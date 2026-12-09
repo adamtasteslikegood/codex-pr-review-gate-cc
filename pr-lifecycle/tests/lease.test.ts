@@ -281,6 +281,40 @@ test('a take while the ticker\'s beat is on its way: the next tick stands the dr
   expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe('session-2')
 })
 
+test('a boundary lost while asking reviewers again ends the pass: no other reviewer is asked, and nothing is logged or saved as asked (#50, R114)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen } = relayed(on)
+  // GitHub gives no push time, and two requestReview reviewers each left a comment that may predate the head (#24): both are asked again.
+  const iso = (s: number): string => new Date(s * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+  w.git.roster = roster({ reviewers: ['alice', 'bob'], requestReview: ['alice', 'bob'] })
+  w.gh.isActivityBroken = true
+  w.gh.commitDate = iso(10)
+  w.gh.issueComments = [120, 130].map((s, n) => ({ id: 31 + n, user: { login: ['alice', 'bob'][n] }, body: '', created_at: iso(s), html_url: `c${31 + n}` }))
+  // Adam breaks the lease just before the first request's boundary: at the record read that follows the head commit's date.
+  let broke: number | undefined
+  w.beforeRead = async key => {
+    if (key !== KEY || broke !== undefined || !w.gh.calls.some(one => one.includes('/commits/'))) return
+    broke = await breakLease(fake, PR_PATH)
+  }
+  await w.clock.advance(599_000)
+  w.gh.hasPr = true
+  await say($, '')
+  expect(w.run?.phase).toBe('collect')
+  const from = seen.length
+  await w.clock.advance(60_000)
+  w.beforeRead = undefined
+  expect(broke).toBe(200)
+  // The first request's beat is refused and the session stands down. With no run left, the second reviewer's boundary would read a
+  // free lease and pass: the pass ends before it.
+  const after = seen.slice(from)
+  expect(after.filter(one => one.op === 'beat').map(one => one.status)).toEqual([409])
+  expect(w.gh.requests).toEqual([])
+  expect(after.filter(one => one.op === 'log').map(one => one.text ?? '').filter(text => !text.includes('stood down'))).toEqual([])
+  expect(after.slice(after.findIndex(one => one.op === 'beat')).filter(one => one.op === 'commit')).toEqual([])
+  expect((w.store.get(KEY) as LifecycleRecord).headArrival?.asked ?? []).toEqual([])
+  expect(w.run).toBeNull()
+  expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
+})
+
 test('a stop while the ticker reads the owner: the prompt the stopped run\'s outbox held is not sent, on the local backend either (#50, R114)', { timeoutMs: 15_000 }, async ($, on) => {
   const { w, fake } = relayed(on, false)
   await toOutbox($)
