@@ -203,7 +203,10 @@ If the agent's follow-up names an issue that already tracks it, the gate
 labels that one instead. An issue counts only once GitHub shows its label; an
 issue filed without it is labelled on the next pass, not filed again. A
 finding whose severity was lost is filed as Critical [P1]. The issue settles
-the finding; a change to its file does not unsettle it. After the merge,
+the finding. A later commit that changes code near a deferral sends it back
+to Codex first (R112): it holds the merge until Codex agrees with it again,
+and then settles by the same issue; no second one is filed. An open finding
+or a dispute stays settled when its file changes. After the merge,
 before the gate archives the record, it checks each follow-up issue: it
 reopens a closed one, and files one again when gh says it no longer exists or
 the reopen fails (see The agent merges). A failure to file holds the merge with gh's words, and the next pass

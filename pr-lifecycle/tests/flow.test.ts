@@ -5937,6 +5937,97 @@ const toFiled = async ($: Parameters<TestBody>[0], w: ReturnType<typeof world>):
   expect((await recordOf(w)).phase).toBe('ready')
 }
 
+/** A push after `toFiled`, resumed into post round 3, which the repo's reviewer covers with nothing new to say. `hunks`: its diff (R73). */
+const pushAfterFiled = async ($: Parameters<TestBody>[0], w: ReturnType<typeof world>, file: string, hunk?: string): Promise<void> => {
+  if (hunk !== undefined) w.git.hunks = [`diff --git a/${file} b/${file}`, `--- a/${file}`, `+++ b/${file}`, hunk].join('\n')
+  await pushCovered($, w, file)
+}
+
+test('R112: a push that changes a filed deferral\'s lines holds the merge until Codex agrees again; it settles by the same issue, with none filed', async ($, on) => {
+  const w = world(on)
+  await toFiled($, w)
+  expect(w.gh.filed).toHaveLength(1)
+  expect(mergeHolds(await recordOf(w))).toEqual([])
+  const spawned = w.spawned.length
+  const labelled = w.gh.labelled.length
+  const rounds = (await recordOf(w)).rounds.length
+  // G2-1 is at src/app.ts:4; the push edits line 6.
+  await pushAfterFiled($, w, 'src/app.ts', '@@ -6 +6 @@')
+  const rec = await recordOf(w)
+  const flagged = rec.findings.find(f => f.id === 'G2-1')
+  expect(flagged).toMatchObject({ status: 'deferred', needsRecheck: true, followUp: '#21', followUpLabel: 'P2' })
+  expect(rec.phase).not.toBe('ready')
+  expect(mergeHolds(rec).map(f => f.id)).toEqual(['G2-1'])
+  const held = await $.tool.call(merge)
+  expect(isHeld(held)).toBe(true)
+  expect(held.deny).toContain('G2-1 [P2] comment from claude[bot]: deferred, Codex has not checked the deferral')
+  // Codex checks the deferral again on the new head, in the round's own check, as it does a rebuttal whose file changed.
+  expect((await runOf(w)).rechecks).toEqual(['G2-1'])
+  const check = w.spawned.slice(spawned).at(-1)
+  expect(check?.prompt).toContain('You check deferrals')
+  expect(check?.prompt).toContain('G2-1 [P2] comment from claude[bot] (src/app.ts:4) (file changed since: re-verify)')
+  expect(check?.prompt).toContain('Follow-up: #21.')
+  await done($, accept('r3-verify', w))
+  const after = await recordOf(w)
+  const g = after.findings.find(f => f.id === 'G2-1')
+  expect(g).toMatchObject({ status: 'deferred', followUp: '#21', followUpLabel: 'P2' })
+  expect(g?.needsRecheck).toBeUndefined()
+  expect(g?.history.at(-1)).toMatchObject({ round: 3, status: 'deferred', deferral: 'agreed', by: 'codex' })
+  expect(after.phase).toBe('ready')
+  expect(mergeHolds(after)).toEqual([])
+  // The check spent no round beyond the one the push itself owed, and charged none.
+  expect(after.rounds.filter(one => one.isCompleted).length).toBe(rounds + 1)
+  expect((await chargedOf(w)).at(-1)?.[2]).toBe(false)
+  // Its issue is the one it had: nothing filed, nothing labelled again.
+  expect(w.gh.filed).toHaveLength(1)
+  expect(w.gh.labelled).toHaveLength(labelled)
+  expect(isHeld(await $.tool.call(merge))).toBe(false)
+})
+
+test('R112: a push elsewhere in a filed deferral\'s file leaves it settled', async ($, on) => {
+  const w = world(on)
+  await toFiled($, w)
+  const spawned = w.spawned.length
+  await pushAfterFiled($, w, 'src/app.ts', '@@ -300 +300 @@')
+  const rec = await recordOf(w)
+  expect(rec.findings.find(f => f.id === 'G2-1')?.needsRecheck).toBeUndefined()
+  expect(mergeHolds(rec)).toEqual([])
+  expect(rec.phase).toBe('ready')
+  expect(w.spawned).toHaveLength(spawned)
+  expect(w.gh.filed).toHaveLength(1)
+  expect(isHeld(await $.tool.call(merge))).toBe(false)
+})
+
+test('R112: a push on another file leaves a filed deferral settled', async ($, on) => {
+  const w = world(on)
+  await toFiled($, w)
+  const spawned = w.spawned.length
+  await pushAfterFiled($, w, 'src/other.ts')
+  const rec = await recordOf(w)
+  expect(rec.findings.find(f => f.id === 'G2-1')?.needsRecheck).toBeUndefined()
+  expect(mergeHolds(rec)).toEqual([])
+  expect(rec.phase).toBe('ready')
+  expect(w.spawned).toHaveLength(spawned)
+  expect(w.gh.filed).toHaveLength(1)
+  expect(isHeld(await $.tool.call(merge))).toBe(false)
+})
+
+test('R112: Codex refusing the re-check of a filed deferral reopens it for the agent; its issue is kept and no second one is filed', async ($, on) => {
+  const w = world(on)
+  await toFiled($, w)
+  await pushAfterFiled($, w, 'src/app.ts', '@@ -6 +6 @@')
+  await done($, accept('r3-verify', w, { 'G2-1': 'the new helper makes it a one-line fix' }))
+  const rec = await recordOf(w)
+  const g = rec.findings.find(f => f.id === 'G2-1')
+  expect(g).toMatchObject({ status: 'open', followUp: '#21' })
+  expect(g?.history.at(-1)).toMatchObject({ round: 3, status: 'open', deferral: 'refused', by: 'codex' })
+  expect(rec.phase).not.toBe('ready')
+  expect(mergeHolds(rec).map(f => f.id)).toEqual(['G2-1'])
+  expect(w.prompts.at(-1)).toContain('Codex says G2-1 can be fixed in this PR: the new helper makes it a one-line fix')
+  expect(w.gh.filed).toHaveLength(1)
+  expect(isHeld(await $.tool.call(merge))).toBe(true)
+})
+
 /** The branch's archived records, oldest first. */
 const archivesOf = (w: ReturnType<typeof world>): LifecycleRecord[] =>
   [...w.store.keys()].filter(one => one.startsWith(`${KEY}:archived:`)).map(one => w.stored(one) as LifecycleRecord)

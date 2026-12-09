@@ -1625,7 +1625,7 @@ test('R92: the issue body says who raised it and where, its severity, the proble
   expect(issueBody(left, { pr: 20, findings: [] })).toContain("Still open when the review rounds ran out. Codex's last word: still reachable from /login.")
 })
 
-test('R92: a finding settles by its issue, labelled at its peak, unless it is security; its file changing does not unsettle it', async () => {
+test('R92: a finding settles by its issue, labelled at its peak, unless it is security; a change near a deferral unsettles it (R112)', async () => {
   const filed = { ...agreedBy(finding({ id: 'G2-1', source: 'github', severity: 'P2', status: 'deferred' })), followUp: '#21', followUpLabel: 'P2' as const }
   expect(isSettledByIssue(filed)).toBe(true)
   expect(isSettledByIssue({ ...filed, followUpLabel: undefined })).toBe(false)
@@ -1634,12 +1634,130 @@ test('R92: a finding settles by its issue, labelled at its peak, unless it is se
   expect(isSettledByIssue({ ...filed, followUp: 'KAN-9' })).toBe(false)
   expect(isSettledByIssue({ ...filed, status: 'open' })).toBe(true)
   expect(isSettledByIssue({ ...filed, status: 'reported-fixed' })).toBe(false)
-  expect(isSettledByIssue({ ...filed, needsRecheck: true })).toBe(true)
+  // R112 (amends R92): Codex agreed with the deferral as the code was, so a change near it is checked before it settles again.
+  expect(isSettledByIssue({ ...filed, needsRecheck: true })).toBe(false)
+  // An open finding filed when the review ran out has no agreement to go stale: it stays settled.
+  expect(isSettledByIssue({ ...filed, status: 'open', needsRecheck: true })).toBe(true)
   // A deferral Codex has not checked never settles, whatever its label says.
   expect(isSettledByIssue({ ...filed, history: [] })).toBe(false)
   const rec = postRec({ findings: [filed] })
   expect(mergeHolds(rec)).toEqual([])
   expect(decideNext(rec)).toEqual({ kind: 'ready' })
+})
+
+/** A P3 deferral to #12 that Codex agreed with, labelled by the gate: settled by its issue (R85, R92). At src/app.ts:100. */
+const settledP3 = (): Finding => {
+  const p3 = finding({ id: 'G2-1', round: 2, source: 'github', reviewer: 'bot', severity: 'P3', peakSeverity: 'P3', severitySource: 'tag', title: 'cache never cleared', line: 100 })
+  const deferred = applyAnswer(p3, { id: 'G2-1', action: 'deferred', note: 'needs the cache rework', followUp: '#12' }, 2, 'main', 4)
+  return { ...ruleDeferral(deferred, true, 2, 5), followUpLabel: 'P3' }
+}
+/** The head moves from a to b with one hunk in `file` (R73). */
+const afterHunk = (f: Finding, file: string, header: string): Finding => {
+  const diff = [`diff --git a/${file} b/${file}`, `--- a/${file}`, `+++ b/${file}`, header].join('\n')
+  return relocate([f], 'a', 'b', new Map([['a', readDiff(diff)]]))[0] as Finding
+}
+
+test('R112: a commit that changes the lines of a deferral settled by its issue unsettles it: it holds the merge and Codex checks it again', async () => {
+  const settled = settledP3()
+  expect(isSettledByIssue(settled)).toBe(true)
+  expect(mergeHolds(postRec({ findings: [settled] }))).toEqual([])
+  const near = afterHunk(settled, 'src/app.ts', '@@ -100 +100 @@')
+  expect(near.needsRecheck).toBe(true)
+  // No link raised it: the re-check is for the change (R58), on the path a raise already takes (R92 M2).
+  expect(raiseOf(near)).toBeUndefined()
+  expect(isDeferralAgreed(near)).toBe(false)
+  expect(isDeferralOwed(near)).toBe(true)
+  expect(isSettledByIssue(near)).toBe(false)
+  expect(checksOwed([near]).map(one => one.id)).toEqual(['G2-1'])
+  const rec = postRec({ findings: [near] })
+  expect(mergeHolds(rec).map(one => one.id)).toEqual(['G2-1'])
+  expect(decideNext(rec)).toMatchObject({ kind: 'blocked', why: 'Codex has not checked the deferral of G2-1', recheck: ['G2-1'] })
+  expect(standingOf(rec, { head: 'a', base: 'dev' }).blockers).toMatchObject([{ kind: 'deferral-unchecked', id: 'G2-1', owner: 'codex' }])
+  // Codex is asked about the deferral, told its file changed.
+  const text = verifyPrompt(runOf({ lifecycle: 'post', round: 3, findings: [near] }), 'abcdef0', [near])
+  expect(text).toContain('You check deferrals')
+  expect(text).toContain('G2-1 [P3] comment from bot (src/app.ts:100) (file changed since: re-verify)')
+  expect(text).toContain('Follow-up: #12. Its reason: needs the cache rework')
+  // Its issue is kept and nothing is filed while the check is owed: not by the filing pass, not at a merge outside the gate.
+  expect(near.followUp).toBe('#12')
+  expect(isFileable(near)).toBe(false)
+  expect(planIssues(rec, 9)).toEqual({ kind: 'none' })
+  expect(planIssues(rec, 9, undefined, { kind: 'outside' })).toEqual({ kind: 'none' })
+  // At any severity (R92 settles every agreed deferral), but never an open finding or a dispute: neither has an agreement to go stale.
+  expect(isSettledByIssue({ ...near, severity: 'P2', peakSeverity: 'P2', followUpLabel: 'P2' })).toBe(false)
+  expect(isSettledByIssue({ ...disputed(), followUp: '#12', followUpLabel: 'P2', needsRecheck: true })).toBe(true)
+})
+
+test('R112: a security deferral owes no re-check for a change, only for a link\'s raise: its file changing lapses the person\'s waiver instead (R55)', async () => {
+  const secure = afterHunk({ ...settledP3(), isSecurity: true }, 'src/app.ts', '@@ -100 +100 @@')
+  expect(secure.needsRecheck).toBe(true)
+  expect(isDeferralOwed(secure)).toBe(false)
+  expect(isDeferralAgreed(secure)).toBe(true)
+  expect(checksOwed([secure])).toEqual([])
+  // Still the person's: no issue settles a security finding.
+  expect(isSettledByIssue(secure)).toBe(false)
+  expect(decideNext(postRec({ findings: [secure] }))).toMatchObject({ kind: 'awaiting-decision' })
+  // A deferral that owes a change's re-check and is then made security by a link stays owed, by the raise.
+  const near = afterHunk(settledP3(), 'src/app.ts', '@@ -100 +100 @@')
+  const dup = linkTo(finding({ id: 'G3-1', round: 3, source: 'github', reviewer: 'bot', severity: 'P3', peakSeverity: 'P3', isSecurity: true, title: 'cache leaks tokens' }), near, 'gate', 3, 9)
+  const made = withLinkedPeak(near, dup)
+  expect(made.isSecurity).toBe(true)
+  expect(raiseOf(made)).toMatchObject({ raisedBy: 'G3-1' })
+  expect(isDeferralOwed(made)).toBe(true)
+  expect(isDeferralAgreed(made)).toBe(false)
+})
+
+test('R112: a commit elsewhere in the file, or in another file, leaves a deferral settled by its issue', async () => {
+  const settled = settledP3()
+  const elsewhere = afterHunk(settled, 'src/app.ts', '@@ -300 +300 @@')
+  const other = afterHunk(settled, 'src/other.ts', '@@ -100 +100 @@')
+  for (const far of [elsewhere, other]) {
+    expect(far.needsRecheck).toBeUndefined()
+    expect(isDeferralAgreed(far)).toBe(true)
+    expect(isSettledByIssue(far)).toBe(true)
+    expect(checksOwed([far])).toEqual([])
+    expect(mergeHolds(postRec({ findings: [far] }))).toEqual([])
+    expect(decideNext(postRec({ findings: [far] }))).toEqual({ kind: 'ready' })
+  }
+  // Lines inserted above it move it without touching it (R73): an edit at the old line is then elsewhere.
+  const moved = afterHunk(settled, 'src/app.ts', '@@ -0,0 +1,50 @@')
+  expect([moved.line, moved.needsRecheck]).toEqual([150, undefined])
+  expect(isSettledByIssue(moved)).toBe(true)
+})
+
+test('R112: once Codex agrees again the deferral settles by the same issue, with none filed; refused, it is open and its issue no longer settles it', async () => {
+  const near = afterHunk(settledP3(), 'src/app.ts', '@@ -100 +100 @@')
+  const again = ruleDeferral(near, true, 3, 10)
+  expect(again.needsRecheck).toBeUndefined()
+  expect(isDeferralOwed(again)).toBe(false)
+  expect([again.followUp, again.followUpLabel]).toEqual(['#12', 'P3'])
+  expect(isSettledByIssue(again)).toBe(true)
+  expect(isChargedRound([again], 3)).toBe(false)
+  const rec = postRec({ findings: [again] })
+  expect(mergeHolds(rec)).toEqual([])
+  expect(decideNext(rec)).toEqual({ kind: 'ready' })
+  // Settled, so the filing pass has nothing to file or label: no second follow-up.
+  expect(planIssues(rec, 9)).toEqual({ kind: 'none' })
+  // A later change near it is checked again, each time.
+  expect(isSettledByIssue(invalidate([again], 'all')[0] as Finding)).toBe(false)
+  // Refused (R92 M2): open again with Codex's reason, the agent's to fix, and the round is charged. The issue is kept, but settles
+  // nothing until the review can do no more and the filing pass labels that same issue again.
+  const refused = ruleDeferral(near, false, 3, 10, 'the change makes it a one-line fix')
+  expect(refused.status).toBe('open')
+  expect(refused.history.at(-1)).toMatchObject({ round: 3, status: 'open', deferral: 'refused', by: 'codex' })
+  expect([refused.followUp, refused.followUpLabel]).toEqual(['#12', undefined])
+  expect(isSettledByIssue(refused)).toBe(false)
+  expect(isChargedRound([refused], 3)).toBe(true)
+  const held = postRec({ findings: [refused] })
+  expect(mergeHolds(held).map(one => one.id)).toEqual(['G2-1'])
+  expect(decideNext(held)).toMatchObject({ kind: 'blocked', why: 'Codex says G2-1 can be fixed in this PR: the change makes it a one-line fix', answer: ['G2-1'] })
+  // Left open at a merge outside the gate, the issue it names is the post-merge check's: never a second one.
+  expect(planIssues(held, 9, undefined, { kind: 'outside' })).toEqual({ kind: 'none' })
+  // Deferred to the same issue again, with Codex's agreement: the filing pass labels the issue it has (`reuse`), and files none.
+  const back = ruleDeferral(applyAnswer(refused, { id: 'G2-1', action: 'deferred', note: 'still needs the rework', followUp: '#12' }, 4, 'main', 11), true, 4, 12)
+  expect(isSettledByIssue(back)).toBe(false)
+  expect(planIssues(postRec({ findings: [back], slug: 'me/repo' }), 13)).toMatchObject({ kind: 'file', items: [{ id: 'G2-1', peak: 'P3', reuse: { repo: 'me/repo', number: 12 } }] })
+  expect(isSettledByIssue({ ...back, followUpLabel: 'P3' })).toBe(true)
 })
 
 test('R92: the gate files open findings, deferrals Codex agreed with and disputes; never security, a link or an unchecked answer', async () => {

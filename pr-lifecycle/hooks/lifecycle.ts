@@ -320,9 +320,10 @@ export function withLinkedPeak(original: Finding, linked: Finding): Finding {
   // no round's cost (ruling on 6b concern 1): the flag Codex's check reads and clears, so its time (R33) and its wording stay. Once per
   // raise: Codex's ruling clears it, and only a further raise sets it again. The raise entry says why (`raiseOf`), even for security alone.
   // A deferral Codex agreed with goes back the same way (R92 M2): its "cannot be fixed in this PR" was given at the lower severity.
+  // One that already owes a change's re-check (R112) takes the raise too: made security, only the raise keeps it owed (`isRecheckOwed`).
   const isRaisedToBlocking = severity !== original.severity && isBlocking({ severity })
   const isMadeSecurity = linked.isSecurity === true && original.isSecurity !== true
-  const isRecheck = (isRaisedToBlocking || isMadeSecurity) && (isAcceptedRebuttal(original) || isDeferralAgreed(original))
+  const isRecheck = (isRaisedToBlocking || isMadeSecurity) && (isAcceptedRebuttal(original) || hasAgreed(original))
   const recheck = isRecheck ? { needsRecheck: true } : {}
   const raised =
     severity === original.severity && !isRecheck
@@ -708,27 +709,38 @@ const deferralRuling = (f: Pick<Finding, 'history'>): FindingEvent | undefined =
 }
 
 /**
- * A deferral Codex has not ruled on (R92 M2, Adam 2026-10-21): at any severity, security included, or one Codex agreed with that a
- * link has since raised into P0/P1 or security (`raiseOf`, as for an accepted rebuttal). The round's free check rules on it, as on a
- * rebuttal; nothing settles by an issue, or waits for the person, before it.
+ * The re-check a deferral Codex agreed with owes (`needsRecheck`): a link raised it into P0/P1 or security (`raiseOf`, as for an
+ * accepted rebuttal), or a later commit changed code near it (R112, as R58 has it for a verified fix): Codex agreed with the code as
+ * it was. A security deferral owes only a raise's: no issue settles it, and a change to its file lapses the person's waiver (R55).
  */
-export const isDeferralOwed = (f: Finding): boolean => f.status === 'deferred' && (deferralRuling(f) === undefined || raiseOf(f) !== undefined)
+const isRecheckOwed = (f: Finding): boolean => f.needsRecheck === true && (f.isSecurity !== true || raiseOf(f) !== undefined)
+
+/**
+ * A deferral Codex has not ruled on (R92 M2, Adam 2026-10-21): at any severity, security included, or one Codex agreed with that
+ * owes a re-check since (`isRecheckOwed`). The round's free check rules on it, as on a rebuttal; nothing settles by an issue, or
+ * waits for the person, before it.
+ */
+export const isDeferralOwed = (f: Finding): boolean => f.status === 'deferred' && (deferralRuling(f) === undefined || isRecheckOwed(f))
+
+/** Codex's last ruling on the deferral was that it cannot reasonably be fixed in this PR, whether or not it owes a re-check since. */
+const hasAgreed = (f: Finding): boolean => f.status === 'deferred' && deferralRuling(f)?.deferral === 'agreed'
 
 /** A deferral Codex agreed cannot reasonably be fixed in this PR (R92 M2), with no re-check owed since: it waits. */
-export const isDeferralAgreed = (f: Finding): boolean =>
-  f.status === 'deferred' && deferralRuling(f)?.deferral === 'agreed' && raiseOf(f) === undefined
+export const isDeferralAgreed = (f: Finding): boolean => hasAgreed(f) && !isRecheckOwed(f)
 
 /**
  * Codex's ruling on a deferral (R92 M2): agreed, it stays deferred and waits; refused, it is open again with Codex's reason and goes
  * back to the agent. The refusal is a Codex `open` right after a deferral, so `isChargedRound` charges the round it is in (R88).
+ * An issue it already has is kept either way (R112): agreed again, that issue settles it as before; refused, the issue's label is
+ * owed again, so it holds until the agent's answer or, when the review can do no more, the filing pass labelling that same issue.
  */
 export function ruleDeferral(f: Finding, holds: boolean, round: number, at: number, note?: string): Finding {
   if (holds) {
     const said = note ?? 'Codex: it cannot reasonably be fixed in this PR'
-    // The ruling clears a raise's re-check, as `acceptRebuttal` does.
+    // The ruling clears the re-check, a raise's or a change's (R112), as `acceptRebuttal` does.
     return { ...f, needsRecheck: undefined, history: [...f.history, { round, status: 'deferred', note: said, deferral: 'agreed', by: 'codex', at }] }
   }
-  const held = markHeld(f, round, 'codex', at, note ?? 'Codex: it can be fixed in this PR')
+  const held = { ...markHeld(f, round, 'codex', at, note ?? 'Codex: it can be fixed in this PR'), followUpLabel: undefined }
   const last = held.history.at(-1)
   return last === undefined ? held : { ...held, history: [...held.history.slice(0, -1), { ...last, deferral: 'refused' }] }
 }
@@ -758,8 +770,9 @@ export const isFileable = (f: Finding): boolean =>
 
 /**
  * A finding settled by its GitHub issue (R92, spec §5.7): not security, open, deferred with Codex's agreement or rebutted, its
- * follow-up names an issue, and that issue carries the label of the highest severity the finding had. Its file changing does not
- * unsettle it (unlike a waiver, R55): the issue stays open for the person.
+ * follow-up names an issue, and that issue carries the label of the highest severity the finding had. A change near a deferral
+ * unsettles it until Codex agrees with it again (R112, `isDeferralOwed`): its issue is kept, and settles it again then. An open
+ * finding or a dispute has no agreement to go stale, so a change does not unsettle it (unlike a waiver, R55).
  */
 export const isSettledByIssue = (f: Finding): boolean =>
   f.isSecurity !== true &&
