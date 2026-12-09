@@ -9,7 +9,7 @@ import type { LifecycleRecord } from '../types'
 import { PRINCIPALS } from './contract'
 import { fakeRelay, HEADERS_OF } from './relay-fake'
 import type { FakeRelay } from './relay-fake'
-import { createPr, done, P1, review, turn, world } from './world'
+import { createPr, done, P1, review, TRAILER, turn, world } from './world'
 import type { World } from './world'
 
 // #29 Part B, Task 8 (R100, R105): the driver holds the relay's lease. It beats every 60 s and at each action boundary (an agent
@@ -21,6 +21,9 @@ const SHARED = JSON.stringify({ sharedStore: { url: URL_, aud: 'aud-tag' } })
 const SLUG = 'me/repo'
 const OBJECT = `${SLUG}@feat/x`
 const PATH = `/v1/${SLUG}/branch/feat%2Fx`
+/** The object of PR 1, where the record is once its PR is open (R103). */
+const PR_OBJECT = `${SLUG}#1`
+const PR_PATH = `/v1/${SLUG}/1`
 const KEY = recordKey('/repo', 'feat/x')
 const OWNER = `${KEY}:owner`
 const { ADAM, CODEX } = PRINCIPALS
@@ -88,9 +91,11 @@ function relayed(on: Parameters<typeof world>[0], isShared = true): Relayed {
 
 const reals = new WeakMap<FakeRelay, Fetch>()
 const realOf = (fake: FakeRelay): Fetch => reals.get(fake) as Fetch
-/** An admin's `breakLease` of the branch object's lease (Adam, the fake's admin): straight to the relay's route, from no checkout's mod. */
-const breakLease = async (fake: FakeRelay): Promise<number> =>
-  (await realOf(fake)(`${URL_}${PATH}`, { method: 'POST', headers: { ...HEADERS_OF.ADAM, 'content-type': 'application/json' }, body: JSON.stringify({ op: 'breakLease' }) })).status
+/** One call as Adam (the fake's admin) straight to the relay's route, from no checkout's mod: its status. */
+const asAdam = async (fake: FakeRelay, path: string, body: Record<string, unknown>): Promise<number> =>
+  (await realOf(fake)(`${URL_}${path}`, { method: 'POST', headers: { ...HEADERS_OF.ADAM, 'content-type': 'application/json' }, body: JSON.stringify(body) })).status
+/** An admin's `breakLease` of the lease on the object at `path`: the branch's, unless a test names the PR's. */
+const breakLease = (fake: FakeRelay, path = PATH): Promise<number> => asAdam(fake, path, { op: 'breakLease' })
 
 /** The lease secret a session of this checkout sends. */
 const secretOf = (w: World, sessionId = 'session-1'): string | undefined => w.store.get(`relay-secret:${sessionId}`) as string | undefined
@@ -227,10 +232,34 @@ async function toOutbox($: Dispatch): Promise<void> {
   await say($, 'resume')
 }
 
-test('a take while the ticker\'s beat is on its way: the next tick stands the driver down, and the prompt its outbox held is not sent (#50, R114)', { timeoutMs: 15_000 }, async ($, on) => {
-  const { w, fake, seen, after, takeAs2 } = relayed(on)
+const roster = (extra: Record<string, unknown>): string => JSON.stringify({ sharedStore: { url: URL_, aud: 'aud-tag' }, checks: [], ...extra })
+const triaged = (step: string) => turn(`ok\n${TRAILER}\n${JSON.stringify({ step, dispositions: [] })}`)
+
+/**
+ * A post-PR review blocked on a reviewer's P1 the agent left unanswered twice, then resumed by the person: the triage prompt waits
+ * in the run's outbox for the ticker (R37). The record is on PR 1's object.
+ */
+async function toPostOutbox($: Dispatch, w: World): Promise<void> {
+  w.git.roster = roster({ reviewers: ['claude[bot]'] })
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'PASS')))
+  await $.tool.call(createPr)
+  const head = w.gh.prHead
+  const at = '1970-01-01T00:01:00Z'
+  w.gh.comments = [{ id: 11, user: { login: 'claude[bot]' }, body: '**P1** SQL injection', path: 'src/app.ts', line: 4, commit_id: head, original_commit_id: head, created_at: at, html_url: 'u11' }]
+  w.gh.reviews = [{ id: 5, user: { login: 'claude[bot]' }, body: '', state: 'COMMENTED', commit_id: head, submitted_at: at }]
+  await w.clock.advance(30_000)
+  await done($, triaged('r2-triage'))
+  await w.clock.advance(1000)
+  await done($, triaged('r2-triage'))
+  await say($, 'resume')
+}
+
+test('a take while the ticker\'s beat is on its way: the next tick stands the driver down, and the triage prompt its outbox held is not sent (#50, R114)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen, after } = relayed(on)
   const clock = w.clock as unknown as MockClock
-  await toOutbox($)
+  await toPostOutbox($, w)
+  expect(w.run?.phase).toBe('triage')
   expect(w.run?.outbox).toContain('resumed on the same head')
   const prompts = w.prompts.length
   const from = seen.length
@@ -238,7 +267,7 @@ test('a take while the ticker\'s beat is on its way: the next tick stands the dr
   let took: number | undefined
   after.fn = async one => {
     if (one.op !== 'beat' || took !== undefined) return
-    took = await takeAs2()
+    took = await asAdam(fake, PR_PATH, { op: 'take', holder: 'session-2', secret: SECRET_2 })
     await clock.sleep(1500)
   }
   await w.clock.advance(5000)
@@ -246,10 +275,10 @@ test('a take while the ticker\'s beat is on its way: the next tick stands the dr
   expect(took).toBe(200)
   // The second tick's beat is refused and stands session 1 down. The first tick then goes on with the run it read before: it has no
   // run left to cross a boundary for, and sends nothing.
-  expect(seen.slice(from).map(one => `${one.op}${one.at} ${one.status}`)).toEqual(['beat@ 200', 'beat@ 409', 'log@ 200'])
+  expect(seen.slice(from).map(one => `${one.op}${one.at} ${one.status}`)).toEqual(['beat# 200', 'beat# 409', 'log# 200'])
   expect(w.run).toBeNull()
   expect(w.prompts).toHaveLength(prompts)
-  expect(fake.objects.get(OBJECT)?.lease?.holder).toBe('session-2')
+  expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe('session-2')
 })
 
 test('a stop while the ticker reads the owner: the prompt the stopped run\'s outbox held is not sent, on the local backend either (#50, R114)', { timeoutMs: 15_000 }, async ($, on) => {
