@@ -315,28 +315,70 @@ test('a boundary lost while asking reviewers again ends the pass: no other revie
   expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
 })
 
+/**
+ * The person stops the run at the first read of the record's owner for which `isNow` holds, on the local backend: a stop that lands
+ * inside a step of the mod, which then goes on with what it read before.
+ */
+function stopAt($: Dispatch, w: World, isNow: () => boolean): { isStopped: () => boolean } {
+  let isStopped = false
+  w.beforeRead = async key => {
+    if (key !== OWNER || isStopped || !isNow()) return
+    isStopped = true
+    await say($, 'stop')
+  }
+  return { isStopped: () => isStopped }
+}
+
+/** After a stop, the agent hears of the stop and of nothing else: no prompt of the step it ended. */
+function expectOnlyTheStop(w: World, prompts: number): void {
+  expect(w.run?.status).toBe('stopped')
+  const sent = w.prompts.slice(prompts)
+  expect(sent).toHaveLength(1)
+  expect(sent[0]).toContain('the person stopped the gate')
+}
+
 test('a stop while the ticker reads the owner: the prompt the stopped run\'s outbox held is not sent, on the local backend either (#50, R114)', { timeoutMs: 15_000 }, async ($, on) => {
   const { w, fake } = relayed(on, false)
   await toOutbox($)
   expect(w.run?.outbox).toContain('resumed on the same head')
   const prompts = w.prompts.length
-  // The person stops the run while the first tick, which already read it with its outbox, checks who owns the record.
-  let isStopped = false
-  w.beforeRead = async key => {
-    if (key !== OWNER || isStopped) return
-    isStopped = true
-    await say($, 'stop')
-  }
+  // The first tick has read the run with its outbox, and checks who owns the record before it sends anything.
+  const stop = stopAt($, w, () => true)
   await w.clock.advance(3000)
   w.beforeRead = undefined
-  expect(isStopped).toBe(true)
-  expect(w.run?.status).toBe('stopped')
-  // The agent hears of the stop, and nothing of the fix step it ended.
-  const sent = w.prompts.slice(prompts)
-  expect(sent).toHaveLength(1)
-  expect(sent[0]).toContain('the person stopped the gate')
-  expect(sent.filter(one => one.includes('resumed on the same head'))).toEqual([])
+  expect(stop.isStopped()).toBe(true)
+  expect(w.prompts.slice(prompts).filter(one => one.includes('resumed on the same head'))).toEqual([])
+  expectOnlyTheStop(w, prompts)
   expect(fake.calls).toEqual([])
+})
+
+test('a stop inside the outbox prompt\'s own boundary: the run is read again after it, and the prompt is not sent (#50, R114)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w } = relayed(on, false)
+  await toOutbox($)
+  const prompts = w.prompts.length
+  // The tick empties the outbox just before it sends the prompt: the next owner read is the boundary's, after the send read the run.
+  const stop = stopAt($, w, () => w.run?.status === 'running' && w.run.outbox === undefined)
+  await w.clock.advance(3000)
+  w.beforeRead = undefined
+  expect(stop.isStopped()).toBe(true)
+  expect(w.prompts.slice(prompts).filter(one => one.includes('resumed on the same head'))).toEqual([])
+  expectOnlyTheStop(w, prompts)
+})
+
+test('a stop inside the fix prompt\'s boundary: the run is read again after it, and the prompt is not sent (#50, R114)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w } = relayed(on, false)
+  await $.tool.call(createPr)
+  const prompts = w.prompts.length
+  // The review's result opens the fix step; the stop lands in the boundary before its prompt.
+  const stop = stopAt($, w, () => w.run?.status === 'running' && w.run.phase === 'fix')
+  await done($, turn(review('r1-review', 'FAIL', [P1])))
+  w.beforeRead = undefined
+  expect(stop.isStopped()).toBe(true)
+  expect(w.prompts).toHaveLength(prompts)
+  // The stop's own note waits for the result's turn to end, and is all the agent hears.
+  await w.clock.advance(2000)
+  expect(w.prompts.slice(prompts).filter(one => one.includes('R1-1'))).toEqual([])
+  expectOnlyTheStop(w, prompts)
 })
 
 test('a headless second session never takes a live lease; an interactive one by the same principal does', { timeoutMs: 15_000 }, async ($, on) => {

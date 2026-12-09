@@ -1635,6 +1635,8 @@ async function beginFix($: Engine, id: string, notes: string | undefined, kind: 
   }
   // Another session runs this record (#13): this one sends its agent nothing. An action boundary (Task 8): an agent turn.
   if (!(await boundary($, opened))) return
+  // The boundary is awaited: a stop or a stand-down that landed during it ended the run, and its prompt with it (R114).
+  if (!(await isRunning($, id))) return
   // The prompt waits for the session to go idle. The step is armed by the main-loop turn that starts with this prompt
   // (`onTurnStart`, R51), so a turn already running when the findings came in is never read as the fix.
   void $.prompt
@@ -2677,6 +2679,8 @@ async function askTriage($: Engine, id: string, text: string): Promise<void> {
   // to cross, and its prompt is not sent (R114): a tick that waited on its beat must not send what the next tick stood down from.
   const run = await getRun($)
   if (run === null || run.id !== id || run.status !== 'running' || !(await boundary($, run))) return
+  // The boundary is awaited: a stop or a stand-down that landed during it ended the run, and its prompt with it (R114).
+  if (!(await isRunning($, id))) return
   void $.prompt
     .submit({ text })
     .then(async entered => {
