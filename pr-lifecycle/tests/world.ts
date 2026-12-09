@@ -176,8 +176,12 @@ export type World = {
     statuses?: object[]
     /** The GitHub Apps `gh api apps/<slug>` knows, by slug (R110): the id each answers with. An unknown slug is a 404. */
     apps?: Record<string, number>
+    /** The rows `gh pr checks` shows where it shows fewer than `checks`: it has one row for a name two apps ran (R110). */
+    checksShown?: object[]
     /** The PR's rollup (`gh api graphql`, R110) fails, as a 502 would. */
     isRollupBroken?: boolean
+    /** The commit the PR's rollup answers for, when a push landed after the PR was read; undefined is `prHead`. */
+    rollupHead?: string
     /** `GET .../commits/<sha>/status` fails, as a 502 would. */
     isStatusBroken?: boolean
     /** `GET .../requested_reviewers` fails, as a 502 would. */
@@ -499,7 +503,7 @@ export function world(on: On): World {
                 : one.conclusion === 'cancelled'
                   ? 'cancel'
                   : 'fail'
-        const rows = (w.gh.checks as Record<string, unknown>[]).map(one => ({
+        const rows = ((w.gh.checksShown ?? w.gh.checks) as Record<string, unknown>[]).map(one => ({
           name: one.name,
           state: String(one.conclusion ?? one.status).toUpperCase(),
           bucket: bucket(one),
@@ -555,7 +559,8 @@ export function world(on: On): World {
           })),
         ]
         const contexts = { nodes, pageInfo: { hasNextPage: false, endCursor: null } }
-        return out(JSON.stringify({ data: { repository: { pullRequest: { commits: { nodes: [{ commit: { statusCheckRollup: { contexts } } }] } } } } }))
+        const commit = { oid: w.gh.rollupHead ?? w.gh.prHead, statusCheckRollup: { contexts } }
+        return out(JSON.stringify({ data: { repository: { pullRequest: { commits: { nodes: [{ commit }] } } } } }))
       }
       const app = args.match(/^api apps\/(\S+) --jq \.id$/)
       if (app !== null) {

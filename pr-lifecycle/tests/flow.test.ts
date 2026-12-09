@@ -4064,6 +4064,48 @@ test('R110: when who reported a bound check cannot be read, the merge is held in
   expect(isHeld(await $.tool.call(merge))).toBe(false)
 })
 
+test('R110 (PR #68 review): a name required both from an app and from any app still reads the app\'s own result', async ($, on) => {
+  const w = world(on)
+  w.gh.mergeAnswer = 'fail'
+  await toPost($, w)
+  w.gh.hasPr = true
+  // A ruleset binds `check` to app 15368; classic protection requires `legacy` from any app, and here `check` too.
+  w.gh.required = [{ context: 'check', integration_id: 15368 }, { context: 'check' }]
+  const run = (app: number, conclusion: string | null = 'success') => ({ name: 'check', status: conclusion === null ? 'in_progress' : 'completed', conclusion, app: { id: app } })
+  await say($, 'waive post reviewed by hand')
+  // gh pr checks shows one row for the name, the passing one here; the bound app's own run is still running, then failing.
+  w.gh.checksShown = [run(99)]
+  w.gh.checks = [run(99), run(15368, null)]
+  expect((await $.tool.call(merge)).deny ?? '').toContain('running: check')
+  w.gh.checks = [run(99), run(15368, 'failure')]
+  expect((await $.tool.call(merge)).deny ?? '').toContain('failing: check')
+  // The bound app never reported: the name-only row does not stand in for it.
+  w.gh.checks = [run(99)]
+  expect((await $.tool.call(merge)).deny ?? '').toContain('required but not reported: check')
+  // Required from any app too, so the other app's failure is not set aside either.
+  w.gh.checksShown = [run(15368)]
+  w.gh.checks = [run(99, 'failure'), run(15368)]
+  expect((await $.tool.call(merge)).deny ?? '').toContain('failing: check')
+  w.gh.checks = [run(99), run(15368)]
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+})
+
+test('R110 (PR #68 review): a rollup that answers for another commit than the standing\'s is not its CI', async ($, on) => {
+  const w = world(on)
+  await toPost($, w)
+  w.gh.hasPr = true
+  w.gh.required = [{ context: 'check', integration_id: 15368 }]
+  w.gh.checks = [{ name: 'check', status: 'completed', conclusion: 'success', app: { id: 15368 } }]
+  await say($, 'waive post reviewed by hand')
+  // A push landed after the PR's head was read: the rollup lists the new commit's checks.
+  w.gh.rollupHead = 'f'.repeat(40)
+  const held = await $.tool.call(merge)
+  expect(isHeld(held)).toBe(true)
+  expect(held.deny ?? '').toContain("the PR's head is now fffffff, so GitHub lists that commit's checks")
+  w.gh.rollupHead = undefined
+  expect(isHeld(await $.tool.call(merge))).toBe(false)
+})
+
 test('R110: collection waits for the bound app\'s run, not for another app\'s check of the same name', async ($, on) => {
   const w = world(on)
   const clock = w.clock

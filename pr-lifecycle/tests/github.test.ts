@@ -671,9 +671,9 @@ test('R110: the rollup reads each check with its source, by gh pr checks\'s buck
     checkSuite: { app: app === null ? null : { databaseId: app }, workflowRun: null },
     ...more,
   })
-  const head = (statusCheckRollup: unknown) =>
-    JSON.stringify({ data: { repository: { pullRequest: { commits: { nodes: [{ commit: { statusCheckRollup } }] } } } } })
-  const page = (nodes: unknown[]) => head({ contexts: { nodes } })
+  const head = (statusCheckRollup: unknown, oid: unknown = 'aaa') =>
+    JSON.stringify({ data: { repository: { pullRequest: { commits: { nodes: [{ commit: { oid, statusCheckRollup } }] } } } } })
+  const page = (nodes: unknown[], oid = 'aaa') => head({ contexts: { nodes } }, oid)
   const ci = { event: 'pull_request', workflow: { name: 'CI' } }
   const text =
     page([
@@ -694,7 +694,8 @@ test('R110: the rollup reads each check with its source, by gh pr checks\'s buck
       { __typename: 'StatusContext', context: 'jenkins', state: 'PENDING', creator: { __typename: 'User', login: 'adam' } },
       { __typename: 'StatusContext', context: 'bare', state: 'ERROR', creator: null },
     ])
-  expect(readSources(text)).toEqual([
+  expect(readSources(text).heads).toEqual(['aaa'])
+  expect(readSources(text).sources).toEqual([
     { name: 'check', bucket: 'pass', app: 15368 },
     { name: 'check', bucket: 'pass', app: 99 },
     { name: 'skip', bucket: 'skipping', app: 1 },
@@ -709,7 +710,17 @@ test('R110: the rollup reads each check with its source, by gh pr checks\'s buck
     { name: 'bare', bucket: 'fail' },
   ])
   // A head with no checks has no rollup; anything that is not the rollup is unreadable.
-  expect(readSources(head(null))).toEqual([])
+  expect(readSources(head(null))).toEqual({ heads: ['aaa'], sources: [] })
+  // A rerun still queued has no start time, so nothing says it is older than the run that passed: both rows stay (PR #68 review).
+  const passed = run('check', 'SUCCESS', 15368, { checkSuite: { app: { databaseId: 15368 }, workflowRun: ci } })
+  const queued = run('check', 'QUEUED', 15368, { checkSuite: { app: { databaseId: 15368 }, workflowRun: ci }, startedAt: null })
+  for (const nodes of [[passed, queued], [queued, passed]]) {
+    expect(readSources(page(nodes)).sources).toEqual([{ name: 'check', bucket: 'pass', app: 15368 }, { name: 'check', bucket: 'pending', app: 15368 }])
+  }
+  // Each page names the commit it answered for: two commits mean a push landed between pages, and a page without one is not the rollup.
+  expect(readSources(page([passed]) + page([queued], 'bbb')).heads).toEqual(['aaa', 'bbb'])
+  expect(() => readSources(head(null, null))).toThrow()
+  expect(readSources('').heads).toEqual([])
   expect(() => readSources(JSON.stringify({ data: { repository: { pullRequest: null } } }))).toThrow()
   expect(() => readSources(JSON.stringify({ message: 'Bad credentials' }))).toThrow()
   expect(() => readSources('<html>proxy error</html>')).toThrow()

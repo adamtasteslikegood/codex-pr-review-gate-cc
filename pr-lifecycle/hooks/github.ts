@@ -1026,7 +1026,7 @@ export type Source = { name: string; bucket: string; app?: number; bot?: string 
  * field for the app, and shows two apps' runs of one name as a single row.
  */
 export const SOURCES_QUERY = `query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
-  repository(owner: $owner, name: $name) { pullRequest(number: $number) { commits(last: 1) { nodes { commit { statusCheckRollup {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { commits(last: 1) { nodes { commit { oid statusCheckRollup {
     contexts(first: 100, after: $endCursor) {
       nodes {
         __typename
@@ -1052,18 +1052,25 @@ const bucketOf = (state: string): string =>
 
 /**
  * The checks of a PR's head with their sources (R110), from the pages SOURCES_QUERY answers: `gh pr checks`'s buckets, and its rule
- * for a name that ran more than once (the latest run per workflow and event), kept apart by app. A head with no checks reads as
- * none. Throws on text that is not the rollup, so the caller can say so.
+ * for a name that ran more than once (the latest run per workflow and event), kept apart by app. A run GitHub gives no start time,
+ * a rerun still queued say, can't be placed before or after another, so it is kept beside it (PR #68 review). A head with no
+ * checks reads as none. `heads` is the commit each page answered for: more than one means a push landed between pages. Throws on
+ * text that is not the rollup, so the caller can say so.
  */
-export function readSources(text: string): Source[] {
-  const runs: (Source & { key: string; at: number })[] = []
+export function readSources(text: string): { heads: string[]; sources: Source[] } {
+  const runs: (Source & { key: string; at: number | undefined })[] = []
   const statuses: Source[] = []
+  const heads = new Set<string>()
   for (const page of readPages(text)) {
     type Pr = { commits?: { nodes?: unknown } }
-    type Head = { commit?: { statusCheckRollup?: { contexts?: { nodes?: unknown } } | null } }
+    type Head = { commit?: { oid?: unknown; statusCheckRollup?: { contexts?: { nodes?: unknown } } | null } }
     const commits = (page as { data?: { repository?: { pullRequest?: Pr | null } | null } } | null)?.data?.repository?.pullRequest?.commits?.nodes
     if (!Array.isArray(commits)) throw new Error(UNREADABLE)
-    const nodes = (commits[0] as Head | undefined)?.commit?.statusCheckRollup?.contexts?.nodes
+    const head = (commits[0] as Head | undefined)?.commit
+    const oid = str(head?.oid)
+    if (oid === undefined) throw new Error(UNREADABLE)
+    heads.add(oid)
+    const nodes = head?.statusCheckRollup?.contexts?.nodes
     for (const node of Array.isArray(nodes) ? (nodes as (Row | null)[]) : []) {
       if (node === null) continue
       if (node.__typename === 'StatusContext') {
@@ -1083,18 +1090,18 @@ export function readSources(text: string): Source[] {
         bucket: bucketOf(state),
         ...(app === undefined ? {} : { app }),
         key: [name, str(suite?.workflowRun?.workflow?.name) ?? '', str(suite?.workflowRun?.event) ?? '', app ?? ''].join('/'),
-        at: Date.parse(str(node.startedAt) ?? '') || 0,
+        at: Date.parse(str(node.startedAt) ?? '') || undefined,
       })
     }
   }
   const seen = new Set<string>()
   const out: Source[] = []
-  for (const one of runs.sort((a, b) => b.at - a.at)) {
-    if (seen.has(one.key)) continue
-    seen.add(one.key)
+  for (const one of [...runs].sort((a, b) => (b.at ?? 0) - (a.at ?? 0))) {
+    if (one.at !== undefined && seen.has(one.key)) continue
+    if (one.at !== undefined) seen.add(one.key)
     out.push({ name: one.name, bucket: one.bucket, ...(one.app === undefined ? {} : { app: one.app }) })
   }
-  return [...out, ...statuses.filter((one, i) => statuses.findIndex(other => other.name === one.name) === i)]
+  return { heads: [...heads], sources: [...out, ...statuses.filter((one, i) => statuses.findIndex(other => other.name === one.name) === i)] }
 }
 
 /** The names of the checks a base requires (R86), each once, whichever app must report it. undefined as readRequiredChecks. */

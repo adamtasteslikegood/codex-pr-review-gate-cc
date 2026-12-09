@@ -1996,19 +1996,25 @@ async function sourcesOf(
   $: Engine,
   root: string,
   slug: string | undefined,
-  pr: number,
+  pr: { number: number; headRefOid: string },
   names: ReadonlySet<string>,
 ): Promise<Source[] | { unreadable: string }> {
   const [owner, name] = (slug ?? '').split('/').slice(-2)
   // Without a known slug, gh fills {owner} and {repo} from the checkout's own remote; -f keeps a numeric owner or name a string.
   const where = owner !== undefined && name !== undefined ? ['-f', `owner=${owner}`, '-f', `name=${name}`] : ['-F', 'owner={owner}', '-F', 'name={repo}']
   const ran = await $.process
-    .run(['gh', 'api', 'graphql', '--paginate', ...where, '-F', `number=${pr}`, '-f', `query=${SOURCES_QUERY}`], { cwd: root, timeoutMs: 60_000 })
+    .run(['gh', 'api', 'graphql', '--paginate', ...where, '-F', `number=${pr.number}`, '-f', `query=${SOURCES_QUERY}`], { cwd: root, timeoutMs: 60_000 })
     .catch((err: unknown) => ({ exitCode: 1, stdout: '', stderr: String(err) }))
   if (ran.exitCode !== 0) return { unreadable: `gh api graphql: ${ran.stderr.trim().slice(0, 160) || `exit ${ran.exitCode}`}` }
   let sources: Source[]
   try {
-    sources = readSources(ran.stdout)
+    const read = readSources(ran.stdout)
+    // The rollup is the PR's newest commit's, whichever that is by now: one for another commit than the standing's is not its CI,
+    // nor are pages that answered for two commits (PR #68 review).
+    const other = read.heads.find(one => one !== pr.headRefOid)
+    if (other !== undefined) return { unreadable: `the PR's head is now ${other.slice(0, 7)}, so GitHub lists that commit's checks` }
+    if (read.heads.length === 0) return { unreadable: 'gh api graphql returned no check rollup' }
+    sources = read.sources
   } catch {
     return { unreadable: 'gh api graphql returned a payload that does not parse' }
   }
@@ -2053,18 +2059,22 @@ export async function gatherStanding(
   const open = new Set(needed.checks.filter(one => one.app === undefined).map(one => one.context))
   const bound = new Map<string, Set<number>>()
   for (const one of needed.checks) if (one.app !== undefined) bound.set(one.context, (bound.get(one.context) ?? new Set<number>()).add(one.app))
-  const sources = bound.size === 0 ? [] : await sourcesOf($, rec.root, repo ?? rec.slug, pr.number, new Set(bound.keys()))
+  const sources = bound.size === 0 ? [] : await sourcesOf($, rec.root, repo ?? rec.slug, pr, new Set(bound.keys()))
   // Who reported a bound check can't be told: that holds, in gh's own words, and every check stays required meanwhile.
   if (!Array.isArray(sources)) return standingOf(rec, at, { unreadable: sources.unreadable, checks: held })
-  const ci: CheckState[] = checks.filter(one => open.has(one.name) || !bound.has(one.name)).map(one => ({ ...one, isRequired: open.has(one.name) }))
+  // A bound name's rows are the rollup's own, one per source, so the named app's result is read from its own run even where
+  // another rule requires the name from any app (PR #68 review): another app's run, or a status no app posted, is not it.
+  const sourced = new Set(bound.keys())
+  const ci: CheckState[] = checks.filter(one => !sourced.has(one.name)).map(one => ({ ...one, isRequired: open.has(one.name) }))
+  for (const one of sources) {
+    const isBound = one.app !== undefined && bound.get(one.name)?.has(one.app) === true
+    if (sourced.has(one.name)) ci.push({ name: one.name, bucket: one.bucket, isRequired: isBound || open.has(one.name) })
+  }
   // A required check that never reported holds the merge too, as GitHub's ruleset does (gate R1-3).
-  const reported = new Set(checks.map(one => one.name))
+  const reported = new Set([...checks, ...sources].map(one => one.name))
   const missing = new Set([...open].filter(name => !reported.has(name)))
   for (const [name, apps] of bound) {
-    // The name's rows are the rollup's own, one per source: another app's run, or a status no app posted, is not the required check.
-    const from = sources.filter(one => one.name === name)
-    if (!open.has(name)) ci.push(...from.map(one => ({ name, bucket: one.bucket, isRequired: one.app !== undefined && apps.has(one.app) })))
-    if ([...apps].some(app => !from.some(one => one.app === app))) missing.add(name)
+    if ([...apps].some(app => !sources.some(one => one.name === name && one.app === app))) missing.add(name)
   }
   return standingOf(rec, at, [...ci, ...[...missing].map(name => ({ name, bucket: 'missing', isRequired: true }))])
 }
