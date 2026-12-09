@@ -5,6 +5,7 @@ import {
   hasOtherSteps,
   isNoAction,
   isTrusted,
+  isWorkflowFile,
   readCheckRuns,
   readInlineComments,
   readIssueComments,
@@ -13,11 +14,14 @@ import {
   readRequested,
   readRequired,
   readRequiredChecks,
+  readRequiredWorkflows,
   readReviews,
   readRoster,
   readSources,
   readStatuses,
   severityHint,
+  SOURCES_QUERY,
+  SOURCES_WITH_FILES_QUERY,
 } from '../hooks/github'
 import type { Feedback } from '../hooks/github'
 
@@ -734,6 +738,50 @@ test('R110: the rollup reads each check with its source, by gh pr checks\'s buck
   expect(() => readSources(JSON.stringify({ data: { repository: { pullRequest: null } } }))).toThrow()
   expect(() => readSources(JSON.stringify({ message: 'Bad credentials' }))).toThrow()
   expect(() => readSources('<html>proxy error</html>')).toThrow()
+})
+
+test('R111: a workflows rule requires its workflow files, by path; a rule that can\'t be read is undefined', async () => {
+  const rule = (parameters: unknown) =>
+    JSON.stringify([{ type: 'pull_request', parameters: {} }, { type: 'workflows', ruleset_source_type: 'Organization', ruleset_source: 'acme', ruleset_id: 42, parameters }])
+  // GitHub's documented shape: the file, the ref and commit it is read at, and the repository that holds it.
+  const one = { path: '.github/workflows/policy.yml', ref: 'refs/heads/main', repository_id: 1296269, sha: 'c'.repeat(40) }
+  const listed = { do_not_enforce_on_create: false, workflows: [one, { path: '.github/workflows/scan.yml', repository_id: 5 }, one] }
+  expect(readRequiredWorkflows(rule(listed))).toEqual(['.github/workflows/policy.yml', '.github/workflows/scan.yml'])
+  expect(readRequiredWorkflows(JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'check' }] } }]))).toEqual([])
+  expect(readRequiredWorkflows('[]')).toEqual([])
+  // The rule names no check context, so the names a base requires are what they were (R86).
+  expect(readRequired(rule(listed), undefined)).toEqual([])
+  // A workflows rule without its list, or with an entry that names no file, is a malformed payload, not an empty policy.
+  for (const bad of [undefined, null, {}, { workflows: 'x' }, { workflows: [{}] }, { workflows: [{ path: '' }] }, { workflows: [{ path: 7 }] }, { workflows: [null] }, { workflows: ['x.yml'] }]) {
+    expect(readRequiredWorkflows(rule(bad))).toBeUndefined()
+  }
+  for (const bad of ['<html>proxy error</html>', '', '{}', '[null]', '[{}]']) expect(readRequiredWorkflows(bad)).toBeUndefined()
+  // A run names its file by the rule's own path; the longer form GitHub writes elsewhere reads as that path too.
+  expect(isWorkflowFile('.github/workflows/policy.yml', '.github/workflows/policy.yml')).toBe(true)
+  expect(isWorkflowFile('acme/central/.github/workflows/policy.yml@refs/heads/main', '.github/workflows/policy.yml')).toBe(true)
+  expect(isWorkflowFile('.github/workflows/policy.yml', '/.github/workflows/policy.yml')).toBe(true)
+  expect(isWorkflowFile('.github/workflows/my-policy.yml', '.github/workflows/policy.yml')).toBe(false)
+  expect(isWorkflowFile('.github/workflows/policy.yml', '.github/workflows/scan.yml')).toBe(false)
+})
+
+test('R111: the rollup keeps the workflow file of each check run when the query asks for it', async () => {
+  expect(SOURCES_WITH_FILES_QUERY).toContain('workflowRun { event workflow { name } file { path } }')
+  expect(SOURCES_QUERY).not.toContain('file {')
+  const run = (name: string, path: string | undefined) => ({
+    __typename: 'CheckRun',
+    name,
+    status: 'COMPLETED',
+    conclusion: 'SUCCESS',
+    startedAt: '2026-11-13T12:00:00Z',
+    checkSuite: { app: { databaseId: 15368 }, workflowRun: { event: 'pull_request', workflow: { name: name }, ...(path === undefined ? {} : { file: { path } }) } },
+  })
+  const nodes = [run('scan', '.github/workflows/policy.yml'), run('lint', undefined), { __typename: 'StatusContext', context: 'deploy', state: 'SUCCESS', creator: null }]
+  const text = JSON.stringify({ data: { repository: { pullRequest: { commits: { nodes: [{ commit: { oid: 'aaa', statusCheckRollup: { contexts: { nodes } } } }] } } } } })
+  expect(readSources(text).sources).toEqual([
+    { name: 'scan', bucket: 'pass', app: 15368, workflow: '.github/workflows/policy.yml' },
+    { name: 'lint', bucket: 'pass', app: 15368 },
+    { name: 'deploy', bucket: 'pass' },
+  ])
 })
 
 test('R87: hasOtherSteps sees steps chained with a PR command, not text inside quotes, $(…) or a heredoc body', async () => {

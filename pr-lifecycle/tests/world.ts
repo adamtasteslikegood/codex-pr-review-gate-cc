@@ -114,6 +114,12 @@ export type World = {
      * the app that must report it (R110); a check in `checks` names its app as `app: { id }` and when it started as `started_at`.
      */
     required?: (string | { context: string; integration_id?: number | null })[]
+    /**
+     * The `parameters` of a ruleset `workflows` rule on the base (R111), as GitHub documents them: `{ workflows: [{ path, ref,
+     * repository_id, sha }] }`; undefined lists no such rule. A check in `checks` names the workflow file whose run reported it as
+     * `workflow: { path }`.
+     */
+    workflowsRule?: unknown
     /** How the rules endpoint answers: 'ok' (default), 'garbage', 'throw', or an HTTP status. */
     rulesAnswer?: 'ok' | 'paged' | 'garbage' | 'throw' | number
     /** How classic protection answers: 'none' (404, the default), 'ok' (requires 'legacy'), 'garbage', 'throw', or an HTTP status. */
@@ -456,7 +462,8 @@ export function world(on: On): World {
         // 'paged': a full first page of other rules, the required-checks rule on the second.
         if (how === 'paged' && !args.includes('&page=')) return out(JSON.stringify(Array.from({ length: 100 }, () => ({ type: 'deletion' }))))
         const listed = names.map(one => (typeof one === 'string' ? { context: one } : one))
-        return out(JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: listed } }]))
+        const workflows = w.gh.workflowsRule === undefined ? [] : [{ type: 'workflows', ruleset_source_type: 'Organization', ruleset_source: 'me', ruleset_id: 7, parameters: w.gh.workflowsRule }]
+        return out(JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: listed } }, ...workflows]))
       }
       if (/^api repos\/\S+\/branches\/\S+\/protection/.test(args)) {
         const how = w.gh.classicAnswer ?? 'none'
@@ -549,7 +556,14 @@ export function world(on: On): World {
             status: upper(one.status),
             conclusion: upper(one.conclusion),
             startedAt: one.started_at ?? null,
-            checkSuite: { app: one.app === undefined ? null : { databaseId: (one.app as { id?: unknown }).id }, workflowRun: null },
+            checkSuite: {
+              app: one.app === undefined ? null : { databaseId: (one.app as { id?: unknown }).id },
+              // The file is in the answer only when the query asked for it (R111).
+              workflowRun:
+                one.workflow === undefined
+                  ? null
+                  : { event: 'pull_request', workflow: { name: 'CI' }, ...(args.includes('file { path }') ? { file: { path: (one.workflow as { path?: unknown }).path } } : {}) },
+            },
           })),
           ...((w.gh.statuses ?? []) as Record<string, unknown>[]).map(one => ({
             __typename: 'StatusContext',

@@ -37,18 +37,21 @@ import {
 import {
   collectionDone,
   isTrusted,
+  isWorkflowFile,
   postsFor,
   readCheckRuns,
   readInlineComments,
   readIssueComments,
   readRequested,
   readRequiredChecks,
+  readRequiredWorkflows,
   readReviews,
   readRoster,
   readSources,
   readStatuses,
   severityHint,
   SOURCES_QUERY,
+  SOURCES_WITH_FILES_QUERY,
 } from './github'
 import type { Check, Feedback, RequiredCheck, Roster, Source } from './github'
 import {
@@ -1918,8 +1921,8 @@ export async function readChecks($: Engine, root: string, pr: number, repo?: str
 }
 
 const required = new Map<string, { found: Required; at: number }>()
-/** A base's required checks: their names, and each with the app its rule names (R110). */
-type Required = { names: Set<string>; checks: RequiredCheck[] }
+/** A base's required checks: their names, each with the app its rule names (R110), and the workflow files its rules require (R111). */
+type Required = { names: Set<string>; checks: RequiredCheck[]; workflows: string[] }
 /** How long a base's required checks are reused: a check made required since is read again after this (gate R1-4). */
 const REQUIRED_TTL_MS = 5 * 60_000
 
@@ -1934,7 +1937,7 @@ export async function requiredChecksOf($: Engine, root: string, slug: string | u
   return 'unknown' in got ? got : got.names
 }
 
-/** requiredChecksOf, with the app each check must come from where its rule names one (R110). */
+/** requiredChecksOf, with the app each check must come from where its rule names one (R110) and the workflows the rules require (R111). */
 async function requiredOf($: Engine, root: string, slug: string | undefined, base: string): Promise<Required | { unknown: string }> {
   // Without a known slug (a waiver-only record), gh fills {owner}/{repo} from the checkout's own remote.
   const repo = slug ?? '{owner}/{repo}'
@@ -1979,7 +1982,10 @@ async function requiredOf($: Engine, root: string, slug: string | undefined, bas
   if (classic.exitCode !== 0 && !isClassicNone) return failed(classicAt, classic)
   const listed = readRequiredChecks(rules.stdout, classic.exitCode === 0 ? classic.stdout : undefined)
   if (listed === undefined) return { unknown: `gh api ${rulesAt} or ${classicAt} returned a payload that does not parse` }
-  const found = { names: new Set(listed.map(one => one.context)), checks: listed }
+  // A workflows rule that can't be read is unknown too: its checks must never read as not required (R111).
+  const workflows = readRequiredWorkflows(rules.stdout)
+  if (workflows === undefined) return { unknown: `gh api ${rulesAt} returned a workflows rule that does not parse` }
+  const found = { names: new Set(listed.map(one => one.context)), checks: listed, workflows }
   required.set(key, { found, at: now })
   return found
 }
@@ -1988,7 +1994,8 @@ async function requiredOf($: Engine, root: string, slug: string | undefined, bas
 const botApps = new Map<string, number>()
 
 /**
- * Who reported each check on the PR's head (R110): the PR's own rollup, read only when a required check names an app. A commit
+ * Who reported each check on the PR's head (R110): the PR's own rollup, read only when a required check names an app or a rule
+ * requires a workflow, and only then with each run's workflow file (`hasFiles`, R111). A commit
  * status has no app of its own, so one under a name in `names` takes its creator's when a bot posted it; a status a person's token
  * posted, or whose app can't be read, has none and satisfies no check bound to an app, as GitHub refuses it at merge.
  */
@@ -1998,12 +2005,16 @@ async function sourcesOf(
   slug: string | undefined,
   pr: { number: number; headRefOid: string },
   names: ReadonlySet<string>,
+  hasFiles: boolean,
 ): Promise<Source[] | { unreadable: string }> {
   const [owner, name] = (slug ?? '').split('/').slice(-2)
   // Without a known slug, gh fills {owner} and {repo} from the checkout's own remote; -f keeps a numeric owner or name a string.
   const where = owner !== undefined && name !== undefined ? ['-f', `owner=${owner}`, '-f', `name=${name}`] : ['-F', 'owner={owner}', '-F', 'name={repo}']
   const ran = await $.process
-    .run(['gh', 'api', 'graphql', '--paginate', ...where, '-F', `number=${pr.number}`, '-f', `query=${SOURCES_QUERY}`], { cwd: root, timeoutMs: 60_000 })
+    .run(['gh', 'api', 'graphql', '--paginate', ...where, '-F', `number=${pr.number}`, '-f', `query=${hasFiles ? SOURCES_WITH_FILES_QUERY : SOURCES_QUERY}`], {
+      cwd: root,
+      timeoutMs: 60_000,
+    })
     .catch((err: unknown) => ({ exitCode: 1, stdout: '', stderr: String(err) }))
   if (ran.exitCode !== 0) return { unreadable: `gh api graphql: ${ran.stderr.trim().slice(0, 160) || `exit ${ran.exitCode}`}` }
   let sources: Source[]
@@ -2059,22 +2070,30 @@ export async function gatherStanding(
   const open = new Set(needed.checks.filter(one => one.app === undefined).map(one => one.context))
   const bound = new Map<string, Set<number>>()
   for (const one of needed.checks) if (one.app !== undefined) bound.set(one.context, (bound.get(one.context) ?? new Set<number>()).add(one.app))
-  const sources = bound.size === 0 ? [] : await sourcesOf($, rec.root, repo ?? rec.slug, pr, new Set(bound.keys()))
-  // Who reported a bound check can't be told: that holds, in gh's own words, and every check stays required meanwhile.
+  const hasWorkflows = needed.workflows.length > 0
+  const sources = bound.size === 0 && !hasWorkflows ? [] : await sourcesOf($, rec.root, repo ?? rec.slug, pr, new Set(bound.keys()), hasWorkflows)
+  // Who reported a check can't be told: that holds, in gh's own words, and every check stays required meanwhile.
   if (!Array.isArray(sources)) return standingOf(rec, at, { unreadable: sources.unreadable, checks: held })
-  // A bound name's rows are the rollup's own, one per source, so the named app's result is read from its own run even where
-  // another rule requires the name from any app (PR #68 review): another app's run, or a status no app posted, is not it.
-  const sourced = new Set(bound.keys())
+  // A workflow a rule requires is required as its run's checks on this head (R111): the run names its file as the rule does.
+  const isOfWorkflow = ({ workflow }: Source): boolean => workflow !== undefined && needed.workflows.some(path => isWorkflowFile(workflow, path))
+  // These names' rows are the rollup's own, one per source, so the named app's result is read from its own run even where
+  // another rule requires the name from any app (PR #68 review): another app's run, a status no app posted, or a same-named
+  // check of a workflow no rule requires, is not the required check.
+  const sourced = new Set([...bound.keys(), ...sources.filter(isOfWorkflow).map(one => one.name)])
   const ci: CheckState[] = checks.filter(one => !sourced.has(one.name)).map(one => ({ ...one, isRequired: open.has(one.name) }))
   for (const one of sources) {
     const isBound = one.app !== undefined && bound.get(one.name)?.has(one.app) === true
-    if (sourced.has(one.name)) ci.push({ name: one.name, bucket: one.bucket, isRequired: isBound || open.has(one.name) })
+    if (sourced.has(one.name)) ci.push({ name: one.name, bucket: one.bucket, isRequired: isBound || isOfWorkflow(one) || open.has(one.name) })
   }
   // A required check that never reported holds the merge too, as GitHub's ruleset does (gate R1-3).
   const reported = new Set([...checks, ...sources].map(one => one.name))
   const missing = new Set([...open].filter(name => !reported.has(name)))
   for (const [name, apps] of bound) {
     if ([...apps].some(app => !sources.some(one => one.name === name && one.app === app))) missing.add(name)
+  }
+  // So does a required workflow with no run on this head: GitHub waits for it, and no check carries its name yet.
+  for (const path of needed.workflows) {
+    if (!sources.some(({ workflow }) => workflow !== undefined && isWorkflowFile(workflow, path))) missing.add(`workflow ${path}`)
   }
   return standingOf(rec, at, [...ci, ...[...missing].map(name => ({ name, bucket: 'missing', isRequired: true }))])
 }
@@ -2341,7 +2360,8 @@ async function pollOnce($: Engine, seen: Run): Promise<void> {
       quietMs: (roster?.quietMinutes ?? config.quietMs / 60_000) * 60_000,
       capMs,
       requested: got.requested ?? [],
-      required: 'unknown' in needed ? 'unknown' : needed.checks,
+      // Which check runs are a required workflow's is not in this read (R111): every reported check stands in for them.
+      required: 'unknown' in needed || needed.workflows.length > 0 ? 'unknown' : needed.checks,
     })
   let done = judge()
   // Coverage that rests on an issue comment (no commit) is checked against the branch's newest push before it ends collection

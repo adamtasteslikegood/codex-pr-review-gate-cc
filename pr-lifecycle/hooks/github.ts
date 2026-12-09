@@ -1022,8 +1022,51 @@ export function readRequiredChecks(rules: string, protection: string | undefined
   return out.filter((one, i) => out.findIndex(other => other.context === one.context && other.app === one.app) === i)
 }
 
-/** A check on a PR's head with who reported it (R110): the app behind a check run, or the bot that posted a commit status. */
-export type Source = { name: string; bucket: string; app?: number; bot?: string }
+/**
+ * The workflow files a base's ruleset `workflows` rules require (R111), by path, from `gh api repos/<slug>/rules/branches/<base>`:
+ * each entry of `parameters.workflows` names its file as `path`. undefined when the payload, or a workflows rule in it, can't be
+ * parsed: every check then counts as required, as for readRequiredChecks.
+ */
+export function readRequiredWorkflows(rules: string): string[] | undefined {
+  let listed: unknown
+  try {
+    listed = JSON.parse(rules)
+  } catch {
+    return undefined
+  }
+  if (!Array.isArray(listed)) return undefined
+  const out: string[] = []
+  for (const rule of listed) {
+    if (typeof rule !== 'object' || rule === null || typeof (rule as { type?: unknown }).type !== 'string') return undefined
+    const row = rule as Record<string, unknown>
+    if (row.type !== 'workflows') continue
+    // A workflows rule without its list, or with an entry that names no file, is a malformed payload, not an empty policy.
+    const params = (typeof row.parameters === 'object' && row.parameters !== null ? row.parameters : {}) as { workflows?: unknown }
+    if (!Array.isArray(params.workflows)) return undefined
+    for (const one of params.workflows as unknown[]) {
+      const path = typeof one === 'object' && one !== null ? str((one as { path?: unknown }).path) : undefined
+      if (path === undefined) return undefined
+      out.push(path)
+    }
+  }
+  return [...new Set(out)]
+}
+
+/**
+ * Whether a workflow run's file is the one a rule requires (R111). A run names its file by the same path the rule does; the longer
+ * form GitHub writes elsewhere, `owner/repo/<path>@<ref>`, is read as that path too.
+ */
+export const isWorkflowFile = (run: string, required: string): boolean => {
+  const at = run.replace(/@.*$/, '').replace(/^\/+/, '')
+  const want = required.replace(/^\/+/, '')
+  return at === want || at.endsWith(`/${want}`)
+}
+
+/**
+ * A check on a PR's head with who reported it (R110): the app behind a check run, or the bot that posted a commit status. `workflow`
+ * is the file of the workflow whose run reported it (R111), read only with SOURCES_WITH_FILES_QUERY.
+ */
+export type Source = { name: string; bucket: string; app?: number; bot?: string; workflow?: string }
 
 /**
  * The PR's own check rollup, the one `gh pr checks` and the merge box read, with each check's source (R110). `gh pr checks` has no
@@ -1041,6 +1084,9 @@ export const SOURCES_QUERY = `query($owner: String!, $name: String!, $number: In
     }
   } } } } } }
 }`
+
+/** SOURCES_QUERY with each check run's workflow file (R111): asked only on a base whose rules require workflows. */
+export const SOURCES_WITH_FILES_QUERY = SOURCES_QUERY.replace('workflow { name }', 'workflow { name } file { path }')
 
 /** `gh pr checks`'s bucket for a rollup state: anything it does not know is still running. */
 const bucketOf = (state: string): string =>
@@ -1089,15 +1135,18 @@ export function readSources(text: string): { heads: string[]; sources: Source[] 
         if (name !== undefined) statuses.push({ name, bucket: bucketOf(str(node.state) ?? ''), ...(bot === undefined ? {} : { bot }) })
         continue
       }
-      const suite = node.checkSuite as { app?: Row | null; workflowRun?: { event?: unknown; workflow?: Row | null } | null } | null | undefined
+      type Run = { event?: unknown; workflow?: Row | null; file?: Row | null }
+      const suite = node.checkSuite as { app?: Row | null; workflowRun?: Run | null } | null | undefined
       const app = num(suite?.app?.databaseId)
       const name = str(node.name)
       if (name === undefined) continue
       const state = node.status === 'COMPLETED' ? (str(node.conclusion) ?? '') : (str(node.status) ?? '')
+      const workflow = str(suite?.workflowRun?.file?.path)
       runs.push({
         name,
         bucket: bucketOf(state),
         ...(app === undefined ? {} : { app }),
+        ...(workflow === undefined ? {} : { workflow }),
         key: [name, str(suite?.workflowRun?.workflow?.name) ?? '', str(suite?.workflowRun?.event) ?? '', app ?? ''].join('/'),
         at: Date.parse(str(node.startedAt) ?? '') || undefined,
       })
@@ -1108,7 +1157,8 @@ export function readSources(text: string): { heads: string[]; sources: Source[] 
   for (const one of [...runs].sort((a, b) => (b.at ?? 0) - (a.at ?? 0))) {
     if (one.at !== undefined && seen.has(one.key)) continue
     if (one.at !== undefined) seen.add(one.key)
-    out.push({ name: one.name, bucket: one.bucket, ...(one.app === undefined ? {} : { app: one.app }) })
+    const { name, bucket, app, workflow } = one
+    out.push({ name, bucket, ...(app === undefined ? {} : { app }), ...(workflow === undefined ? {} : { workflow }) })
   }
   return { heads: [...heads], sources: [...out, ...statuses.filter((one, i) => statuses.findIndex(other => other.name === one.name) === i)] }
 }
