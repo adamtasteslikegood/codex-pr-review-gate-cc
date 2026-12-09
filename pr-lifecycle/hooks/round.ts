@@ -42,13 +42,15 @@ import {
   readInlineComments,
   readIssueComments,
   readRequested,
-  readRequired,
+  readRequiredChecks,
   readReviews,
   readRoster,
+  readSources,
   readStatuses,
   severityHint,
+  SOURCES_QUERY,
 } from './github'
-import type { Check, Feedback, Roster } from './github'
+import type { Check, Feedback, RequiredCheck, Roster, Source } from './github'
 import {
   acceptRebuttal,
   answersOf,
@@ -408,6 +410,7 @@ export function setup(c: Config): void {
   config = c
   queued = []
   required.clear()
+  botApps.clear()
   // A reload drops the module's timers: the merge watcher starts afresh when something needs it.
   stopWatcher()
   watchRoots.clear()
@@ -1914,7 +1917,9 @@ export async function readChecks($: Engine, root: string, pr: number, repo?: str
   return /no checks reported/i.test(ran.stderr) ? [] : { unreadable: ran.stderr.trim().slice(0, 200) || `gh pr checks exited ${ran.exitCode}` }
 }
 
-const required = new Map<string, { found: Set<string>; at: number }>()
+const required = new Map<string, { found: Required; at: number }>()
+/** A base's required checks: their names, and each with the app its rule names (R110). */
+type Required = { names: Set<string>; checks: RequiredCheck[] }
 /** How long a base's required checks are reused: a check made required since is read again after this (gate R1-4). */
 const REQUIRED_TTL_MS = 5 * 60_000
 
@@ -1925,6 +1930,12 @@ const REQUIRED_TTL_MS = 5 * 60_000
  * that holds the merge (R86, gate R3-1, R3-2) and is not cached (PR #19 review).
  */
 export async function requiredChecksOf($: Engine, root: string, slug: string | undefined, base: string): Promise<Set<string> | { unknown: string }> {
+  const got = await requiredOf($, root, slug, base)
+  return 'unknown' in got ? got : got.names
+}
+
+/** requiredChecksOf, with the app each check must come from where its rule names one (R110). */
+async function requiredOf($: Engine, root: string, slug: string | undefined, base: string): Promise<Required | { unknown: string }> {
   // Without a known slug (a waiver-only record), gh fills {owner}/{repo} from the checkout's own remote.
   const repo = slug ?? '{owner}/{repo}'
   const key = `${slug ?? root}:${base}`
@@ -1966,11 +1977,61 @@ export async function requiredChecksOf($: Engine, root: string, slug: string | u
   // A protected branch that requires no status checks (reviews only, say) answers "Required status checks not enabled" (gate R4-1, R4-2).
   const isClassicNone = classic.exitCode !== 0 && /Branch not protected|Required status checks not enabled/i.test(classic.stderr)
   if (classic.exitCode !== 0 && !isClassicNone) return failed(classicAt, classic)
-  const listed = readRequired(rules.stdout, classic.exitCode === 0 ? classic.stdout : undefined)
+  const listed = readRequiredChecks(rules.stdout, classic.exitCode === 0 ? classic.stdout : undefined)
   if (listed === undefined) return { unknown: `gh api ${rulesAt} or ${classicAt} returned a payload that does not parse` }
-  const found = new Set(listed)
+  const found = { names: new Set(listed.map(one => one.context)), checks: listed }
   required.set(key, { found, at: now })
   return found
+}
+
+/** The app behind a bot login, by id: `<slug>[bot]` is the app `apps/<slug>`. Kept once read; a failed read is asked again. */
+const botApps = new Map<string, number>()
+
+/**
+ * Who reported each check on the PR's head (R110): the PR's own rollup, read only when a required check names an app. A commit
+ * status has no app of its own, so one under a name in `names` takes its creator's when a bot posted it; a status a person's token
+ * posted, or whose app can't be read, has none and satisfies no check bound to an app, as GitHub refuses it at merge.
+ */
+async function sourcesOf(
+  $: Engine,
+  root: string,
+  slug: string | undefined,
+  pr: number,
+  names: ReadonlySet<string>,
+): Promise<Source[] | { unreadable: string }> {
+  const [owner, name] = (slug ?? '').split('/').slice(-2)
+  // Without a known slug, gh fills {owner} and {repo} from the checkout's own remote; -f keeps a numeric owner or name a string.
+  const where = owner !== undefined && name !== undefined ? ['-f', `owner=${owner}`, '-f', `name=${name}`] : ['-F', 'owner={owner}', '-F', 'name={repo}']
+  const ran = await $.process
+    .run(['gh', 'api', 'graphql', '--paginate', ...where, '-F', `number=${pr}`, '-f', `query=${SOURCES_QUERY}`], { cwd: root, timeoutMs: 60_000 })
+    .catch((err: unknown) => ({ exitCode: 1, stdout: '', stderr: String(err) }))
+  if (ran.exitCode !== 0) return { unreadable: `gh api graphql: ${ran.stderr.trim().slice(0, 160) || `exit ${ran.exitCode}`}` }
+  let sources: Source[]
+  try {
+    sources = readSources(ran.stdout)
+  } catch {
+    return { unreadable: 'gh api graphql returned a payload that does not parse' }
+  }
+  const out: Source[] = []
+  for (const one of sources) {
+    if (one.bot === undefined || !names.has(one.name)) {
+      out.push(one)
+      continue
+    }
+    let app = botApps.get(one.bot)
+    if (app === undefined) {
+      const asked = await $.process
+        .run(['gh', 'api', `apps/${encodeURIComponent(one.bot)}`, '--jq', '.id'], { cwd: root, timeoutMs: 30_000 })
+        .catch(() => ({ exitCode: 1, stdout: '' }))
+      const id = asked.exitCode === 0 ? Number(asked.stdout.trim()) : NaN
+      if (Number.isInteger(id) && id > 0) {
+        app = id
+        botApps.set(one.bot, id)
+      }
+    }
+    out.push({ ...one, ...(app === undefined ? {} : { app }) })
+  }
+  return out
 }
 
 /** The standing of a PR head (R79): the record's findings and review, its checks, and which of them its base requires. */
@@ -1981,18 +2042,31 @@ export async function gatherStanding(
   repo?: string,
 ): Promise<Standing> {
   const checks = await readChecks($, rec.root, pr.number, repo)
-  const needed = !Array.isArray(checks) ? new Set<string>() : await requiredChecksOf($, rec.root, repo ?? rec.slug, pr.baseRefName)
-  // A required check that never reported holds the merge too, as GitHub's ruleset does (gate R1-3).
-  const reported = new Set(Array.isArray(checks) ? checks.map(one => one.name) : [])
+  const at = { head: pr.headRefOid, base: pr.baseRefName }
+  if (!Array.isArray(checks)) return standingOf(rec, at, checks)
+  const needed = await requiredOf($, rec.root, repo ?? rec.slug, pr.baseRefName)
+  const held = checks.map(one => ({ ...one, isRequired: true }))
   // A base whose required checks can't be read makes every reported check required, so a waiver sets none aside (R86, PR19-2).
   // It adds no hold of its own: GitHub's ruleset still enforces required checks at merge (Adam's ruling on gate R2-2, option B).
-  if (!(needed instanceof Set)) {
-    return standingOf(rec, { head: pr.headRefOid, base: pr.baseRefName }, (checks as CheckState[]).map(one => ({ ...one, isRequired: true })))
+  if ('unknown' in needed) return standingOf(rec, at, held)
+  // A check whose rule names an app is satisfied only by that app (R110); one no rule binds is matched by name, as before.
+  const open = new Set(needed.checks.filter(one => one.app === undefined).map(one => one.context))
+  const bound = new Map<string, Set<number>>()
+  for (const one of needed.checks) if (one.app !== undefined) bound.set(one.context, (bound.get(one.context) ?? new Set<number>()).add(one.app))
+  const sources = bound.size === 0 ? [] : await sourcesOf($, rec.root, repo ?? rec.slug, pr.number, new Set(bound.keys()))
+  // Who reported a bound check can't be told: that holds, in gh's own words, and every check stays required meanwhile.
+  if (!Array.isArray(sources)) return standingOf(rec, at, { unreadable: sources.unreadable, checks: held })
+  const ci: CheckState[] = checks.filter(one => open.has(one.name) || !bound.has(one.name)).map(one => ({ ...one, isRequired: open.has(one.name) }))
+  // A required check that never reported holds the merge too, as GitHub's ruleset does (gate R1-3).
+  const reported = new Set(checks.map(one => one.name))
+  const missing = new Set([...open].filter(name => !reported.has(name)))
+  for (const [name, apps] of bound) {
+    // The name's rows are the rollup's own, one per source: another app's run, or a status no app posted, is not the required check.
+    const from = sources.filter(one => one.name === name)
+    if (!open.has(name)) ci.push(...from.map(one => ({ name, bucket: one.bucket, isRequired: one.app !== undefined && apps.has(one.app) })))
+    if ([...apps].some(app => !from.some(one => one.app === app))) missing.add(name)
   }
-  const missing = [...needed].filter(name => !reported.has(name)).map(name => ({ name, bucket: 'missing', isRequired: true }))
-  const ci: CheckState[] | { unreadable: string } =
-    !Array.isArray(checks) ? checks : [...checks.map(one => ({ ...one, isRequired: needed.has(one.name) })), ...missing]
-  return standingOf(rec, { head: pr.headRefOid, base: pr.baseRefName }, ci)
+  return standingOf(rec, at, [...ci, ...[...missing].map(name => ({ name, bucket: 'missing', isRequired: true }))])
 }
 
 /** Everything GitHub holds for the PR now. Only these polls establish that feedback arrived. */
@@ -2243,7 +2317,7 @@ async function pollOnce($: Engine, seen: Run): Promise<void> {
   }
   const capMs = (roster?.waitCapMinutes ?? config.waitCapMs / 60_000) * 60_000
   // The base's required checks (R86): unknown makes every reported check stand in.
-  const needed = await requiredChecksOf($, run.root, rec.slug, run.base)
+  const needed = await requiredOf($, run.root, rec.slug, run.base)
   const judge = () =>
     collectionDone({
       roster,
@@ -2257,7 +2331,7 @@ async function pollOnce($: Engine, seen: Run): Promise<void> {
       quietMs: (roster?.quietMinutes ?? config.quietMs / 60_000) * 60_000,
       capMs,
       requested: got.requested ?? [],
-      required: needed instanceof Set ? [...needed] : 'unknown',
+      required: 'unknown' in needed ? 'unknown' : needed.checks,
     })
   let done = judge()
   // Coverage that rests on an issue comment (no commit) is checked against the branch's newest push before it ends collection

@@ -3981,6 +3981,103 @@ test('gate R1-3: a required check that never reported holds a waived merge until
   expect(isHeld(await $.tool.call(merge))).toBe(false)
 })
 
+test('R110: a required check bound to an app is not satisfied by another app\'s passing check of the same name', async ($, on) => {
+  const w = world(on)
+  // About the guard: GitHub refuses each merge it lets through, so the lifecycle stays for the next one.
+  w.gh.mergeAnswer = 'fail'
+  await toPost($, w)
+  w.gh.hasPr = true
+  w.gh.required = [{ context: 'check', integration_id: 15368 }]
+  const run = (app: number, conclusion: string | null = 'success') => ({ name: 'check', status: conclusion === null ? 'in_progress' : 'completed', conclusion, app: { id: app } })
+  // App 99 reports a passing `check`; the app the rule names has reported nothing.
+  w.gh.checks = [run(99)]
+  await say($, 'waive post reviewed by hand')
+  const held = await $.tool.call(merge)
+  expect(isHeld(held)).toBe(true)
+  expect(held.deny ?? '').toContain('required but not reported: check')
+  // The bound app's own run decides, whatever the other reports: running holds, failing holds, passing releases.
+  w.gh.checks = [run(99), run(15368, null)]
+  expect((await $.tool.call(merge)).deny ?? '').toContain('running: check')
+  w.gh.checks = [run(99), run(15368, 'failure')]
+  expect((await $.tool.call(merge)).deny ?? '').toContain('failing: check')
+  w.gh.checks = [run(99), run(15368)]
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  // The other app's check is not the required one: the waiver sets its failure aside.
+  w.gh.checks = [run(99, 'failure'), run(15368)]
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  // The rule names an app, so the PR's rollup was read for who reported each check.
+  expect(w.gh.calls.some(one => one.startsWith('api graphql') && one.includes('statusCheckRollup'))).toBe(true)
+})
+
+test('R110: a rule that names no app is matched by name as before, and the rollup is not read', async ($, on) => {
+  const w = world(on)
+  await toPost($, w)
+  w.gh.hasPr = true
+  w.gh.required = [{ context: 'check' }, { context: 'lint', integration_id: null }]
+  w.gh.checks = [{ name: 'check', status: 'completed', conclusion: 'success', app: { id: 99 } }, { name: 'lint', status: 'completed', conclusion: 'success', app: { id: 7 } }]
+  await say($, 'waive post reviewed by hand')
+  expect(isHeld(await $.tool.call(merge))).toBe(false)
+  expect(w.gh.calls.some(one => one.startsWith('api graphql'))).toBe(false)
+})
+
+test('R110: a commit status satisfies a check bound to an app only when that app\'s bot posted it', async ($, on) => {
+  const w = world(on)
+  await toPost($, w)
+  w.gh.hasPr = true
+  w.gh.required = [{ context: 'deploy', integration_id: 8329 }]
+  w.gh.apps = { vercel: 8329, other: 5 }
+  w.gh.checks = [{ name: 'unit', status: 'completed', conclusion: 'success', app: { id: 15368 } }]
+  await say($, 'waive post reviewed by hand')
+  const posted = (creator: object | null, state = 'success') => [{ context: 'deploy', state, ...(creator === null ? {} : { creator }) }]
+  // A person's token, another app's bot, a bot whose app GitHub does not name, and no creator at all: none is the app.
+  for (const creator of [{ __typename: 'User', login: 'adam' }, { __typename: 'Bot', login: 'other' }, { __typename: 'Bot', login: 'ghost' }, null]) {
+    w.gh.statuses = posted(creator)
+    const held = await $.tool.call(merge)
+    expect(isHeld(held)).toBe(true)
+    expect(held.deny ?? '').toContain('required but not reported: deploy')
+  }
+  // The app's own bot: its status is the required check, pending or failing as it says, and passing releases the merge.
+  w.gh.statuses = posted({ __typename: 'Bot', login: 'vercel' }, 'pending')
+  expect((await $.tool.call(merge)).deny ?? '').toContain('running: deploy')
+  w.gh.statuses = posted({ __typename: 'Bot', login: 'vercel' }, 'failure')
+  expect((await $.tool.call(merge)).deny ?? '').toContain('failing: deploy')
+  w.gh.statuses = posted({ __typename: 'Bot', login: 'vercel' })
+  expect(isHeld(await $.tool.call(merge))).toBe(false)
+  // The app behind a bot is asked once and kept; one that could not be read is asked again.
+  expect(w.gh.calls.filter(one => one === 'api apps/vercel --jq .id').length).toBe(1)
+  expect(w.gh.calls.filter(one => one === 'api apps/ghost --jq .id').length).toBe(1)
+})
+
+test('R110: when who reported a bound check cannot be read, the merge is held in gh\'s own words and nothing is set aside', async ($, on) => {
+  const w = world(on)
+  await toPost($, w)
+  w.gh.hasPr = true
+  w.gh.required = [{ context: 'check', integration_id: 15368 }]
+  w.gh.checks = [{ name: 'check', status: 'completed', conclusion: 'success', app: { id: 15368 } }, { name: 'lint', status: 'completed', conclusion: 'failure', app: { id: 7 } }]
+  await say($, 'waive post reviewed by hand')
+  w.gh.isRollupBroken = true
+  const held = await $.tool.call(merge)
+  expect(isHeld(held)).toBe(true)
+  expect(held.deny ?? '').toContain('gh api graphql: gh: Server Error (HTTP 502)')
+  expect(held.deny ?? '').toContain('lint')
+  w.gh.isRollupBroken = false
+  expect(isHeld(await $.tool.call(merge))).toBe(false)
+})
+
+test('R110: collection waits for the bound app\'s run, not for another app\'s check of the same name', async ($, on) => {
+  const w = world(on)
+  const clock = w.clock
+  w.gh.required = [{ context: 'check', integration_id: 15368 }]
+  await toPost($, w)
+  w.gh.checks = [{ name: 'check', status: 'completed', conclusion: 'success', app: { id: 99 } }]
+  w.gh.reviews = covers(w.gh.prHead)
+  await clock.advance(30_000)
+  expect((await runOf(w)).phase).toBe('collect')
+  w.gh.checks = [{ name: 'check', status: 'completed', conclusion: 'success', app: { id: 99 } }, { name: 'check', status: 'completed', conclusion: 'success', app: { id: 15368 } }]
+  await clock.advance(30_000)
+  expect((await runOf(w)).phase).not.toBe('collect')
+})
+
 test('R86, gate R2-2 option B: unreadable required checks make every reported check required, with no hold of their own', async ($, on) => {
   const w = world(on)
   // About the guard: GitHub refuses each merge it lets through, so the lifecycle stays for the next one (spec §5.12 archives a merged one).
