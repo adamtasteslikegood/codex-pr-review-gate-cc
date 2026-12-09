@@ -1069,18 +1069,8 @@ export function readRequiredWorkflows(rules: string): RequiredWorkflow[] | undef
   return out
 }
 
-/**
- * Whether a workflow run's file is the one a rule requires (R111). A run names its file by the same path the rule does, which is
- * compared as it stands first: a file name may hold an `@` (PR #70 review). The longer form GitHub writes elsewhere,
- * `owner/repo/<path>@<ref>`, is read as that path too.
- */
-export const isWorkflowFile = (run: string, required: string): boolean => {
-  const at = run.replace(/^\/+/, '')
-  const want = required.replace(/^\/+/, '')
-  if (at === want) return true
-  const qualified = /^[^/]+\/[^/]+\/(.+)$/.exec(at)?.[1]
-  return qualified === want || qualified?.startsWith(`${want}@`) === true
-}
+/** GitHub provides the workflow file's repository-relative path separately from the repository and revision. */
+export const isWorkflowFile = (run: string, required: string): boolean => run.replace(/^\/+/, '') === required.replace(/^\/+/, '')
 
 /**
  * A check on a PR's head with who reported it (R110): the app behind a check run, or the bot that posted a commit status. `workflow`

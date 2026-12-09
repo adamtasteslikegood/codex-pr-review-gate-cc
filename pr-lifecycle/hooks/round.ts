@@ -414,7 +414,6 @@ export function setup(c: Config): void {
   queued = []
   required.clear()
   botApps.clear()
-  repoNames.clear()
   // A reload drops the module's timers: the merge watcher starts afresh when something needs it.
   stopWatcher()
   watchRoots.clear()
@@ -2060,9 +2059,6 @@ async function sourcesOf(
   return out
 }
 
-/** A repository's `owner/name` by its id, as a workflows rule names the repository that holds a workflow (R111). Kept once read. */
-const repoNames = new Map<number, string>()
-
 type NamedWorkflow = { path: string; repo: string; sha?: string }
 
 async function namedWorkflows(
@@ -2072,6 +2068,7 @@ async function namedWorkflows(
 ): Promise<{ named: NamedWorkflow[]; unreadable?: string }> {
   const named: NamedWorkflow[] = []
   let unreadable: string | undefined
+  const repoNames = new Map<number, string>()
   const refs = new Map<string, string>()
   const read = async (at: string, field: string, valid: RegExp): Promise<string | undefined> => {
     const asked = await $.process.run(['gh', 'api', at, '--jq', field], { cwd: root, timeoutMs: 30_000 })

@@ -774,17 +774,14 @@ test('R111: a workflows rule requires its workflow files, each in its repository
     expect(readRequiredWorkflows(rule(bad))).toBeUndefined()
   }
   for (const bad of ['<html>proxy error</html>', '', '{}', '[null]', '[{}]']) expect(readRequiredWorkflows(bad)).toBeUndefined()
-  // A run names its file by the rule's own path; the longer form GitHub writes elsewhere reads as that path too.
+  // The structured file path is relative to its source repository. Do not guess where a ref starts in a qualified value.
   expect(isWorkflowFile('.github/workflows/policy.yml', '.github/workflows/policy.yml')).toBe(true)
-  expect(isWorkflowFile('acme/central/.github/workflows/policy.yml@refs/heads/main', '.github/workflows/policy.yml')).toBe(true)
   expect(isWorkflowFile('.github/workflows/policy.yml', '/.github/workflows/policy.yml')).toBe(true)
   expect(isWorkflowFile('.github/workflows/my-policy.yml', '.github/workflows/policy.yml')).toBe(false)
-  expect(isWorkflowFile('.github/workflows/policy.yml', '.github/workflows/scan.yml')).toBe(false)
-  // A file name may hold an `@`: the path is compared as it stands before a ref is cut from the longer form (PR #70 review).
   expect(isWorkflowFile('.github/workflows/policy@v2.yml', '.github/workflows/policy@v2.yml')).toBe(true)
-  expect(isWorkflowFile('acme/central/.github/workflows/policy@v2.yml@refs/heads/main', '.github/workflows/policy@v2.yml')).toBe(true)
-  expect(isWorkflowFile('acme/central/.github/workflows/policy.yml', '.github/workflows/policy.yml')).toBe(true)
-  expect(isWorkflowFile('.github/workflows/policy.yml@v2', '.github/workflows/policy.yml')).toBe(false)
+  expect(isWorkflowFile('.github/workflows/policy.yml@v2.yml', '.github/workflows/policy.yml')).toBe(false)
+  expect(isWorkflowFile('acme/central/.github/workflows/policy.yml@v2.yml@refs/heads/main', '.github/workflows/policy.yml')).toBe(false)
+  expect(isWorkflowFile('acme/central/.github/workflows/policy.yml@refs/heads/main', '.github/workflows/policy.yml')).toBe(false)
 })
 
 test('R111 (PR #70 review): where every reported row must finish, a running row is waited for beside a finished one of its name', async () => {

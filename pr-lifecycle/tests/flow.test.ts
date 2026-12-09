@@ -4167,8 +4167,6 @@ test('R111: the checks of a workflow a ruleset requires are required, and a requ
   expect((await $.tool.call(merge)).deny).toBeUndefined()
   // The rollup was asked for each run's workflow file, which it is only when a rule requires a workflow.
   expect(w.gh.calls.some(one => one.startsWith('api graphql') && one.includes('file { path repositoryName repositoryFileUrl }'))).toBe(true)
-  // The repository that holds the workflow is named once and kept.
-  expect(w.gh.calls.filter(one => one === 'api repositories/1296269 --jq .full_name').length).toBe(1)
 })
 
 test('R111 (PR #70 review): the PR\'s own workflow at the required workflow\'s path does not stand in for it', async ($, on) => {
@@ -4204,6 +4202,21 @@ test('R111: a passing run from another workflow revision or event does not satis
   w.gh.checks = [job('scan', 'success', POLICY, CENTRAL, 'd'.repeat(40)), job('scan', 'success', POLICY, CENTRAL, 'c'.repeat(40), 'push')]
   expect((await $.tool.call(merge)).deny ?? '').toContain(missing)
   w.gh.checks.push(job('scan', 'success', POLICY, CENTRAL))
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+})
+
+test('R111: a renamed source repository keeps the same workflow rule ID', async ($, on) => {
+  const w = world(on)
+  w.gh.mergeAnswer = 'fail'
+  await toPost($, w)
+  w.gh.required = []
+  w.gh.workflowsRule = workflowsRule
+  w.gh.repositories = { 1296269: CENTRAL }
+  w.gh.checks = [job('scan', 'success', POLICY, CENTRAL)]
+  await say($, 'waive post reviewed by hand')
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  w.gh.repositories[1296269] = 'other-org/renamed'
+  w.gh.checks = [job('scan', 'success', POLICY, 'other-org/renamed')]
   expect((await $.tool.call(merge)).deny).toBeUndefined()
 })
 
