@@ -4,7 +4,7 @@ import type { HttpInit, HttpResponse } from 'claude-code'
 
 import { newRecord } from '../hooks/lifecycle'
 import { isKeptBy, isOwnedElsewhere, isStoodDownBy, setSession } from '../hooks/round'
-import { beatLease, claimLease, forgetLeases, forgetOptIns, readLease, recordKey, saveRecord, StaleRecord, updateRecord } from '../hooks/store'
+import { beatLease, claimLease, forgetLeases, forgetOptIns, ledgerCall, readLease, recordKey, saveRecord, StaleRecord, updateRecord } from '../hooks/store'
 import type { LifecycleRecord } from '../types'
 import { PRINCIPALS } from './contract'
 import { fakeRelay, HEADERS_OF } from './relay-fake'
@@ -509,6 +509,24 @@ test('a commit refused with 423 empties the kept lease: the next ownership check
   expect(await isOwnedElsewhere(one, '/repo', 'feat/x')).toBe(true)
   expect(fake.calls.slice(calls).filter(call => ['take', 'claim'].includes(String((call.body as { op?: string }).op)))).toEqual([])
   expect(fake.objects.get(OBJECT)?.lease?.holder).toBe('session-2')
+})
+
+test('a fileAdopt refused with 423 empties the kept lease: the next ownership check reads the relay (#50, R114)', async (_$, on) => {
+  const { w, fake } = relayed(on)
+  const one = engineOf(w, fake, w.store, 'session-1')
+  await saveRecord(one, seed())
+  expect('mine' in (await claimLease(one, '/repo', 'feat/x', false))).toBe(true)
+  // Session 2 takes the live lease after session 1's boundary beat; session 1's adoption of a stale filing claim meets it.
+  const two = engineOf(w, fake, new Map<string, unknown>([[KEY, structuredClone(w.store.get(KEY))]]), 'session-2')
+  expect('mine' in (await claimLease(two, '/repo', 'feat/x', true))).toBe(true)
+  const adopt = await ledgerCall(one, '/repo', 'feat/x', { op: 'fileAdopt', key: 'L:R1-1:1', result: { repo: SLUG, number: 21 }, secret: secretOf(w) })
+  expect(adopt).toMatchObject({ status: 423 })
+  // Only the lease's holder adopts: the 423 says the lease is no longer session 1's, and nothing answers "mine" from its cache.
+  const calls = fake.calls.length
+  expect(await readLease(one, '/repo', 'feat/x')).toMatchObject({ held: { holder: 'session-2' } })
+  expect(fake.calls.slice(calls).map(call => (call.body as { op?: string }).op)).toEqual(['read'])
+  setSession(true)
+  expect(await isOwnedElsewhere(one, '/repo', 'feat/x')).toBe(true)
 })
 
 test('after a pre-PR pass ends, the relay holds no lease, and a headless start in the same checkout is not refused', { timeoutMs: 15_000 }, async ($, on) => {
