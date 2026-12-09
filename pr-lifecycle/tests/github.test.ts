@@ -751,19 +751,23 @@ test('R110: the rollup reads each check with its source, by gh pr checks\'s buck
   expect(() => readSources('<html>proxy error</html>')).toThrow()
 })
 
-test('R111: a workflows rule requires its workflow files, by path; a rule that can\'t be read is undefined', async () => {
+test('R111: a workflows rule requires its workflow files, each in its repository; a rule that can\'t be read is undefined', async () => {
   const rule = (parameters: unknown) =>
     JSON.stringify([{ type: 'pull_request', parameters: {} }, { type: 'workflows', ruleset_source_type: 'Organization', ruleset_source: 'acme', ruleset_id: 42, parameters }])
   // GitHub's documented shape: the file, the ref and commit it is read at, and the repository that holds it.
   const one = { path: '.github/workflows/policy.yml', ref: 'refs/heads/main', repository_id: 1296269, sha: 'c'.repeat(40) }
   const listed = { do_not_enforce_on_create: false, workflows: [one, { path: '.github/workflows/scan.yml', repository_id: 5 }, one] }
-  expect(readRequiredWorkflows(rule(listed))).toEqual(['.github/workflows/policy.yml', '.github/workflows/scan.yml'])
+  expect(readRequiredWorkflows(rule(listed))).toEqual([{ path: '.github/workflows/policy.yml', repositoryId: 1296269 }, { path: '.github/workflows/scan.yml', repositoryId: 5 }])
+  // The same file name in two repositories is two workflows (PR #70 review).
+  const twice = readRequiredWorkflows(rule({ workflows: [one, { ...one, repository_id: 5 }] }))
+  expect(twice).toEqual([{ path: one.path, repositoryId: 1296269 }, { path: one.path, repositoryId: 5 }])
   expect(readRequiredWorkflows(JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'check' }] } }]))).toEqual([])
   expect(readRequiredWorkflows('[]')).toEqual([])
   // The rule names no check context, so the names a base requires are what they were (R86).
   expect(readRequired(rule(listed), undefined)).toEqual([])
-  // A workflows rule without its list, or with an entry that names no file, is a malformed payload, not an empty policy.
-  for (const bad of [undefined, null, {}, { workflows: 'x' }, { workflows: [{}] }, { workflows: [{ path: '' }] }, { workflows: [{ path: 7 }] }, { workflows: [null] }, { workflows: ['x.yml'] }]) {
+  // A workflows rule without its list, or with an entry that names no file or no repository, is a malformed payload, not an empty policy.
+  const entries = [{}, { path: '', repository_id: 5 }, { path: 7, repository_id: 5 }, { path: 'x.yml' }, { path: 'x.yml', repository_id: '5' }, { path: 'x.yml', repository_id: 0 }, null, 'x.yml']
+  for (const bad of [undefined, null, {}, { workflows: 'x' }, ...entries.map(entry => ({ workflows: [entry] }))]) {
     expect(readRequiredWorkflows(rule(bad))).toBeUndefined()
   }
   for (const bad of ['<html>proxy error</html>', '', '{}', '[null]', '[{}]']) expect(readRequiredWorkflows(bad)).toBeUndefined()
@@ -775,23 +779,43 @@ test('R111: a workflows rule requires its workflow files, by path; a rule that c
   expect(isWorkflowFile('.github/workflows/policy.yml', '.github/workflows/scan.yml')).toBe(false)
 })
 
-test('R111: the rollup keeps the workflow file of each check run when the query asks for it', async () => {
-  expect(SOURCES_WITH_FILES_QUERY).toContain('workflowRun { event workflow { name } file { path } }')
+test('R111: the rollup keeps the workflow file of each check run, and the repository that stores it, when the query asks for them', async () => {
+  expect(SOURCES_WITH_FILES_QUERY).toContain('workflowRun { event workflow { name } file { path repositoryName } }')
   expect(SOURCES_QUERY).not.toContain('file {')
-  const run = (name: string, path: string | undefined) => ({
+  const run = (name: string, file: { path: string; repositoryName: string } | undefined, conclusion = 'SUCCESS', startedAt = '2026-11-13T12:00:00Z') => ({
     __typename: 'CheckRun',
     name,
     status: 'COMPLETED',
-    conclusion: 'SUCCESS',
-    startedAt: '2026-11-13T12:00:00Z',
-    checkSuite: { app: { databaseId: 15368 }, workflowRun: { event: 'pull_request', workflow: { name: name }, ...(path === undefined ? {} : { file: { path } }) } },
+    conclusion,
+    startedAt,
+    checkSuite: { app: { databaseId: 15368 }, workflowRun: { event: 'pull_request', workflow: { name: 'CI' }, ...(file === undefined ? {} : { file }) } },
   })
-  const nodes = [run('scan', '.github/workflows/policy.yml'), run('lint', undefined), { __typename: 'StatusContext', context: 'deploy', state: 'SUCCESS', creator: null }]
-  const text = JSON.stringify({ data: { repository: { pullRequest: { commits: { nodes: [{ commit: { oid: 'aaa', statusCheckRollup: { contexts: { nodes } } } }] } } } } })
-  expect(readSources(text).sources).toEqual([
-    { name: 'scan', bucket: 'pass', app: 15368, workflow: '.github/workflows/policy.yml' },
+  const page = (nodes: unknown[]) =>
+    JSON.stringify({ data: { repository: { pullRequest: { commits: { nodes: [{ commit: { oid: 'aaa', statusCheckRollup: { contexts: { nodes } } } }] } } } } })
+  const policy = { path: '.github/workflows/policy.yml', repositoryName: 'acme/central' }
+  const nodes = [run('scan', policy), run('lint', undefined), { __typename: 'StatusContext', context: 'deploy', state: 'SUCCESS', creator: null }]
+  expect(readSources(page(nodes)).sources).toEqual([
+    { name: 'scan', bucket: 'pass', app: 15368, workflow: '.github/workflows/policy.yml', workflowRepo: 'acme/central' },
     { name: 'lint', bucket: 'pass', app: 15368 },
     { name: 'deploy', bucket: 'pass' },
+  ])
+  // Two files with one workflow name, event and job name are two rows, the older run included: the required file's run is not
+  // dropped for the other's newer one, nor one repository's for another's at the same path (PR #70 review).
+  const own = { path: '.github/workflows/ci.yml', repositoryName: 'me/repo' }
+  const twin = { path: '.github/workflows/policy.yml', repositoryName: 'me/repo' }
+  const rows = [
+    run('scan', own, 'SUCCESS', '2026-11-13T13:00:00Z'),
+    run('scan', twin, 'SUCCESS', '2026-11-13T12:30:00Z'),
+    run('scan', policy, 'FAILURE', '2026-11-13T12:00:00Z'),
+  ]
+  expect(readSources(page(rows)).sources).toEqual([
+    { name: 'scan', bucket: 'pass', app: 15368, workflow: '.github/workflows/ci.yml', workflowRepo: 'me/repo' },
+    { name: 'scan', bucket: 'pass', app: 15368, workflow: '.github/workflows/policy.yml', workflowRepo: 'me/repo' },
+    { name: 'scan', bucket: 'fail', app: 15368, workflow: '.github/workflows/policy.yml', workflowRepo: 'acme/central' },
+  ])
+  // A rerun of the same file still takes the earlier run's place.
+  expect(readSources(page([run('scan', policy, 'FAILURE'), run('scan', policy, 'SUCCESS', '2026-11-13T13:00:00Z')])).sources).toEqual([
+    { name: 'scan', bucket: 'pass', app: 15368, workflow: '.github/workflows/policy.yml', workflowRepo: 'acme/central' },
   ])
 })
 

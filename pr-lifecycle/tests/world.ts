@@ -117,9 +117,11 @@ export type World = {
     /**
      * The `parameters` of a ruleset `workflows` rule on the base (R111), as GitHub documents them: `{ workflows: [{ path, ref,
      * repository_id, sha }] }`; undefined lists no such rule. A check in `checks` names the workflow file whose run reported it as
-     * `workflow: { path }`.
+     * `workflow: { path, repository }`, the repository that stores the file; without one it is the PR's own, me/repo.
      */
     workflowsRule?: unknown
+    /** The repositories `gh api repositories/<id>` can name (R111), by id; an id not listed is a 404. */
+    repositories?: Record<number, string>
     /** How the rules endpoint answers: 'ok' (default), 'garbage', 'throw', or an HTTP status. */
     rulesAnswer?: 'ok' | 'paged' | 'garbage' | 'throw' | number
     /** How classic protection answers: 'none' (404, the default), 'ok' (requires 'legacy'), 'garbage', 'throw', or an HTTP status. */
@@ -549,6 +551,10 @@ export function world(on: On): World {
       if (args.startsWith('api graphql') && args.includes('statusCheckRollup')) {
         if (w.gh.isRollupBroken === true) return failed('gh: Server Error (HTTP 502)')
         const upper = (value: unknown): string | null => (typeof value === 'string' ? value.toUpperCase() : null)
+        const fileOf = (workflow: unknown) => {
+          const file = workflow as { path?: unknown; repository?: unknown }
+          return { path: file.path, repositoryName: file.repository ?? 'me/repo' }
+        }
         const nodes = [
           ...(w.gh.checks as Record<string, unknown>[]).map(one => ({
             __typename: 'CheckRun',
@@ -562,7 +568,7 @@ export function world(on: On): World {
               workflowRun:
                 one.workflow === undefined
                   ? null
-                  : { event: 'pull_request', workflow: { name: 'CI' }, ...(args.includes('file { path }') ? { file: { path: (one.workflow as { path?: unknown }).path } } : {}) },
+                  : { event: 'pull_request', workflow: { name: 'CI' }, ...(args.includes('file { path repositoryName }') ? { file: fileOf(one.workflow) } : {}) },
             },
           })),
           ...((w.gh.statuses ?? []) as Record<string, unknown>[]).map(one => ({
@@ -575,6 +581,11 @@ export function world(on: On): World {
         const contexts = { nodes: w.gh.isRollupBroken === 'malformed' ? {} : nodes, pageInfo: { hasNextPage: false, endCursor: null } }
         const commit = { oid: w.gh.rollupHead ?? w.gh.prHead, statusCheckRollup: { contexts } }
         return out(JSON.stringify({ data: { repository: { pullRequest: { commits: { nodes: [{ commit }] } } } } }))
+      }
+      const named = args.match(/^api repositories\/(\d+) --jq \.full_name$/)
+      if (named !== null) {
+        const name = w.gh.repositories?.[Number(named[1])]
+        return name === undefined ? failed('gh: Not Found (HTTP 404)') : out(`${name}\n`)
       }
       const app = args.match(/^api apps\/(\S+) --jq \.id$/)
       if (app !== null) {

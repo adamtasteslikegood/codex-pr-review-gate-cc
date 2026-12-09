@@ -53,7 +53,7 @@ import {
   SOURCES_QUERY,
   SOURCES_WITH_FILES_QUERY,
 } from './github'
-import type { Check, Feedback, RequiredCheck, Roster, Source } from './github'
+import type { Check, Feedback, RequiredCheck, RequiredWorkflow, Roster, Source } from './github'
 import {
   acceptRebuttal,
   answersOf,
@@ -414,6 +414,7 @@ export function setup(c: Config): void {
   queued = []
   required.clear()
   botApps.clear()
+  repoNames.clear()
   // A reload drops the module's timers: the merge watcher starts afresh when something needs it.
   stopWatcher()
   watchRoots.clear()
@@ -1929,8 +1930,8 @@ export async function readChecks($: Engine, root: string, pr: number, repo?: str
 }
 
 const required = new Map<string, { found: Required; at: number }>()
-/** A base's required checks: their names, each with the app its rule names (R110), and the workflow files its rules require (R111). */
-type Required = { names: Set<string>; checks: RequiredCheck[]; workflows: string[] }
+/** A base's required checks: their names, each with the app its rule names (R110), and the workflows its rules require (R111). */
+type Required = { names: Set<string>; checks: RequiredCheck[]; workflows: RequiredWorkflow[] }
 /** How long a base's required checks are reused: a check made required since is read again after this (gate R1-4). */
 const REQUIRED_TTL_MS = 5 * 60_000
 
@@ -2059,6 +2060,30 @@ async function sourcesOf(
   return out
 }
 
+/** A repository's `owner/name` by its id, as a workflows rule names the repository that holds a workflow (R111). Kept once read. */
+const repoNames = new Map<number, string>()
+
+/**
+ * Each required workflow with the name of the repository that holds its file (R111), or undefined when one can't be read (a
+ * private repository this gh login can't see, say): the workflow can't then be told from another at the same path.
+ */
+async function namedWorkflows($: Engine, root: string, workflows: readonly RequiredWorkflow[]): Promise<{ path: string; repo: string }[] | undefined> {
+  const out: { path: string; repo: string }[] = []
+  for (const one of workflows) {
+    let repo = repoNames.get(one.repositoryId)
+    if (repo === undefined) {
+      const asked = await $.process
+        .run(['gh', 'api', `repositories/${one.repositoryId}`, '--jq', '.full_name'], { cwd: root, timeoutMs: 30_000 })
+        .catch(() => ({ exitCode: 1, stdout: '' }))
+      repo = asked.exitCode === 0 && /^[^/\s]+\/[^/\s]+$/.test(asked.stdout.trim()) ? asked.stdout.trim() : undefined
+      if (repo === undefined) return undefined
+      repoNames.set(one.repositoryId, repo)
+    }
+    out.push({ path: one.path, repo })
+  }
+  return out
+}
+
 /** The standing of a PR head (R79): the record's findings and review, its checks, and which of them its base requires. */
 export async function gatherStanding(
   $: Engine,
@@ -2078,12 +2103,19 @@ export async function gatherStanding(
   const open = new Set(needed.checks.filter(one => one.app === undefined).map(one => one.context))
   const bound = new Map<string, Set<number>>()
   for (const one of needed.checks) if (one.app !== undefined) bound.set(one.context, (bound.get(one.context) ?? new Set<number>()).add(one.app))
-  const hasWorkflows = needed.workflows.length > 0
+  // A workflow whose repository can't be named can't be resolved on this head: every reported check counts as required, with no
+  // hold of its own, as for a required list that can't be read (R111, R86).
+  const workflows = await namedWorkflows($, rec.root, needed.workflows)
+  if (workflows === undefined) return standingOf(rec, at, held)
+  const hasWorkflows = workflows.length > 0
   const sources = bound.size === 0 && !hasWorkflows ? [] : await sourcesOf($, rec.root, repo ?? rec.slug, pr, new Set(bound.keys()), hasWorkflows)
   // Who reported a check can't be told: that holds, in gh's own words, and every check stays required meanwhile.
   if (!Array.isArray(sources)) return standingOf(rec, at, { unreadable: sources.unreadable, checks: held })
-  // A workflow a rule requires is required as its run's checks on this head (R111): the run names its file as the rule does.
-  const isOfWorkflow = ({ workflow }: Source): boolean => workflow !== undefined && needed.workflows.some(path => isWorkflowFile(workflow, path))
+  // A workflow a rule requires is required as its run's checks on this head (R111): the run names its file as the rule does, and
+  // the repository that stores it, so a workflow of the PR's own repository at the same path is not taken for it (PR #70 review).
+  const isRunOf = (one: Source, wanted: { path: string; repo: string }): boolean =>
+    one.workflow !== undefined && isWorkflowFile(one.workflow, wanted.path) && one.workflowRepo?.toLowerCase() === wanted.repo.toLowerCase()
+  const isOfWorkflow = (one: Source): boolean => workflows.some(wanted => isRunOf(one, wanted))
   // These names' rows are the rollup's own, one per source, so the named app's result is read from its own run even where
   // another rule requires the name from any app (PR #68 review): another app's run, a status no app posted, or a same-named
   // check of a workflow no rule requires, is not the required check.
@@ -2100,8 +2132,8 @@ export async function gatherStanding(
     if ([...apps].some(app => !sources.some(one => one.name === name && one.app === app))) missing.add(name)
   }
   // So does a required workflow with no run on this head: GitHub waits for it, and no check carries its name yet.
-  for (const path of needed.workflows) {
-    if (!sources.some(({ workflow }) => workflow !== undefined && isWorkflowFile(workflow, path))) missing.add(`workflow ${path}`)
+  for (const wanted of workflows) {
+    if (!sources.some(one => isRunOf(one, wanted))) missing.add(`workflow ${wanted.path} (${wanted.repo})`)
   }
   return standingOf(rec, at, [...ci, ...[...missing].map(name => ({ name, bucket: 'missing', isRequired: true }))])
 }
@@ -2368,8 +2400,9 @@ async function pollOnce($: Engine, seen: Run): Promise<void> {
       quietMs: (roster?.quietMinutes ?? config.quietMs / 60_000) * 60_000,
       capMs,
       requested: got.requested ?? [],
-      // Which check runs are a required workflow's is not in this read (R111): every reported check stands in for them.
-      required: 'unknown' in needed || needed.workflows.length > 0 ? 'unknown' : needed.checks,
+      // Which check runs are a required workflow's is not in this read (R111): every reported check stands in for them, beside
+      // the checks the base requires by name or by app (PR #70 review).
+      required: 'unknown' in needed ? 'unknown' : needed.workflows.length === 0 ? needed.checks : [...needed.checks, ...new Set(got.checks.map(one => one.name))],
     })
   let done = judge()
   // Coverage that rests on an issue comment (no commit) is checked against the branch's newest push before it ends collection
