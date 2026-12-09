@@ -757,10 +757,13 @@ test('R111: a workflows rule requires its workflow files, each in its repository
   // GitHub's documented shape: the file, the ref and commit it is read at, and the repository that holds it.
   const one = { path: '.github/workflows/policy.yml', ref: 'refs/heads/main', repository_id: 1296269, sha: 'c'.repeat(40) }
   const listed = { do_not_enforce_on_create: false, workflows: [one, { path: '.github/workflows/scan.yml', repository_id: 5 }, one] }
-  expect(readRequiredWorkflows(rule(listed))).toEqual([{ path: '.github/workflows/policy.yml', repositoryId: 1296269 }, { path: '.github/workflows/scan.yml', repositoryId: 5 }])
+  expect(readRequiredWorkflows(rule(listed))).toEqual([{ path: '.github/workflows/policy.yml', repositoryId: 1296269, ref: one.ref, sha: one.sha }, { path: '.github/workflows/scan.yml', repositoryId: 5 }])
   // The same file name in two repositories is two workflows (PR #70 review).
   const twice = readRequiredWorkflows(rule({ workflows: [one, { ...one, repository_id: 5 }] }))
-  expect(twice).toEqual([{ path: one.path, repositoryId: 1296269 }, { path: one.path, repositoryId: 5 }])
+  expect(twice).toEqual([
+    { path: one.path, repositoryId: 1296269, ref: one.ref, sha: one.sha },
+    { path: one.path, repositoryId: 5, ref: one.ref, sha: one.sha },
+  ])
   expect(readRequiredWorkflows(JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'check' }] } }]))).toEqual([])
   expect(readRequiredWorkflows('[]')).toEqual([])
   // The rule names no check context, so the names a base requires are what they were (R86).
@@ -777,10 +780,29 @@ test('R111: a workflows rule requires its workflow files, each in its repository
   expect(isWorkflowFile('.github/workflows/policy.yml', '/.github/workflows/policy.yml')).toBe(true)
   expect(isWorkflowFile('.github/workflows/my-policy.yml', '.github/workflows/policy.yml')).toBe(false)
   expect(isWorkflowFile('.github/workflows/policy.yml', '.github/workflows/scan.yml')).toBe(false)
+  // A file name may hold an `@`: the path is compared as it stands before a ref is cut from the longer form (PR #70 review).
+  expect(isWorkflowFile('.github/workflows/policy@v2.yml', '.github/workflows/policy@v2.yml')).toBe(true)
+  expect(isWorkflowFile('acme/central/.github/workflows/policy@v2.yml@refs/heads/main', '.github/workflows/policy@v2.yml')).toBe(true)
+  expect(isWorkflowFile('acme/central/.github/workflows/policy.yml', '.github/workflows/policy.yml')).toBe(true)
+  expect(isWorkflowFile('.github/workflows/policy.yml@v2', '.github/workflows/policy.yml')).toBe(false)
+})
+
+test('R111 (PR #70 review): where every reported row must finish, a running row is waited for beside a finished one of its name', async () => {
+  const at = { ...base, feedback: [], now: 60_000 }
+  const row = (name: string, status: string) => ({ name, status, conclusion: status === 'completed' ? 'success' : null })
+  const both = [row('scan', 'completed'), row('scan', 'in_progress')]
+  // By name, the finished row answers for the running one; row by row, it does not.
+  expect(collectionDone({ ...at, required: ['scan'], checks: both })).toMatchObject({ isDone: true, isComplete: true })
+  expect(collectionDone({ ...at, required: [], everyRow: true, checks: both })).toMatchObject({ isDone: false, missing: ['scan'] })
+  expect(collectionDone({ ...at, required: [], everyRow: true, checks: [row('scan', 'completed'), row('scan', 'completed')] })).toMatchObject({ isDone: true, isComplete: true })
+  // The checks the base requires by name or by app are still waited for beside the rows.
+  expect(collectionDone({ ...at, required: [{ context: 'check', app: 15368 }], everyRow: true, checks: [row('scan', 'completed')] })).toMatchObject({ isDone: false, missing: ['check'] })
+  // No rows and nothing required: the quiet window decides, as before.
+  expect(collectionDone({ ...at, required: [], everyRow: true, checks: [] })).toMatchObject({ isDone: false })
 })
 
 test('R111: the rollup keeps the workflow file of each check run, and the repository that stores it, when the query asks for them', async () => {
-  expect(SOURCES_WITH_FILES_QUERY).toContain('workflowRun { event workflow { name } file { path repositoryName } }')
+  expect(SOURCES_WITH_FILES_QUERY).toContain('workflowRun { event workflow { name } file { path repositoryName repositoryFileUrl } }')
   expect(SOURCES_QUERY).not.toContain('file {')
   const run = (name: string, file: { path: string; repositoryName: string } | undefined, conclusion = 'SUCCESS', startedAt = '2026-11-13T12:00:00Z') => ({
     __typename: 'CheckRun',
@@ -795,7 +817,7 @@ test('R111: the rollup keeps the workflow file of each check run, and the reposi
   const policy = { path: '.github/workflows/policy.yml', repositoryName: 'acme/central' }
   const nodes = [run('scan', policy), run('lint', undefined), { __typename: 'StatusContext', context: 'deploy', state: 'SUCCESS', creator: null }]
   expect(readSources(page(nodes)).sources).toEqual([
-    { name: 'scan', bucket: 'pass', app: 15368, workflow: '.github/workflows/policy.yml', workflowRepo: 'acme/central' },
+    { name: 'scan', bucket: 'pass', app: 15368, workflow: '.github/workflows/policy.yml', workflowRepo: 'acme/central', workflowEvent: 'pull_request' },
     { name: 'lint', bucket: 'pass', app: 15368 },
     { name: 'deploy', bucket: 'pass' },
   ])
@@ -809,13 +831,13 @@ test('R111: the rollup keeps the workflow file of each check run, and the reposi
     run('scan', policy, 'FAILURE', '2026-11-13T12:00:00Z'),
   ]
   expect(readSources(page(rows)).sources).toEqual([
-    { name: 'scan', bucket: 'pass', app: 15368, workflow: '.github/workflows/ci.yml', workflowRepo: 'me/repo' },
-    { name: 'scan', bucket: 'pass', app: 15368, workflow: '.github/workflows/policy.yml', workflowRepo: 'me/repo' },
-    { name: 'scan', bucket: 'fail', app: 15368, workflow: '.github/workflows/policy.yml', workflowRepo: 'acme/central' },
+    { name: 'scan', bucket: 'pass', app: 15368, workflow: '.github/workflows/ci.yml', workflowRepo: 'me/repo', workflowEvent: 'pull_request' },
+    { name: 'scan', bucket: 'pass', app: 15368, workflow: '.github/workflows/policy.yml', workflowRepo: 'me/repo', workflowEvent: 'pull_request' },
+    { name: 'scan', bucket: 'fail', app: 15368, workflow: '.github/workflows/policy.yml', workflowRepo: 'acme/central', workflowEvent: 'pull_request' },
   ])
   // A rerun of the same file still takes the earlier run's place.
   expect(readSources(page([run('scan', policy, 'FAILURE'), run('scan', policy, 'SUCCESS', '2026-11-13T13:00:00Z')])).sources).toEqual([
-    { name: 'scan', bucket: 'pass', app: 15368, workflow: '.github/workflows/policy.yml', workflowRepo: 'acme/central' },
+    { name: 'scan', bucket: 'pass', app: 15368, workflow: '.github/workflows/policy.yml', workflowRepo: 'acme/central', workflowEvent: 'pull_request' },
   ])
 })
 
