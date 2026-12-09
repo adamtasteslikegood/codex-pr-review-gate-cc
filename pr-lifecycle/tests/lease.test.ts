@@ -88,6 +88,9 @@ function relayed(on: Parameters<typeof world>[0], isShared = true): Relayed {
 
 const reals = new WeakMap<FakeRelay, Fetch>()
 const realOf = (fake: FakeRelay): Fetch => reals.get(fake) as Fetch
+/** An admin's `breakLease` of the branch object's lease (Adam, the fake's admin): straight to the relay's route, from no checkout's mod. */
+const breakLease = async (fake: FakeRelay): Promise<number> =>
+  (await realOf(fake)(`${URL_}${PATH}`, { method: 'POST', headers: { ...HEADERS_OF.ADAM, 'content-type': 'application/json' }, body: JSON.stringify({ op: 'breakLease' }) })).status
 
 /** The lease secret a session of this checkout sends. */
 const secretOf = (w: World, sessionId = 'session-1'): string | undefined => w.store.get(`relay-secret:${sessionId}`) as string | undefined
@@ -163,6 +166,56 @@ test('a take between the driver\'s change and its next boundary: that beat is lo
   expect(seen.slice(at).find(one => one.op === 'beat')?.status).toBe(409)
   expect(w.prompts).toHaveLength(prompts)
   expect(w.run).toBeNull()
+})
+
+test('an admin\'s breakLease right after the old driver\'s beat: its next boundary beat is lost (409), it stands down, and nothing is dispatched (#50)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen, after } = relayed(on)
+  await $.tool.call(createPr)
+  const spawned = w.spawned.length
+  const prompts = w.prompts.length
+  // Adam breaks the lease the moment the ticker's beat lands: the old driver's kept lease still says "mine" for two minutes.
+  let broke: number | undefined
+  after.fn = async one => {
+    if (one.op !== 'beat' || one.status !== 200 || broke !== undefined) return
+    broke = await breakLease(fake)
+  }
+  await w.clock.advance(61_000)
+  after.fn = undefined
+  expect(broke).toBe(200)
+  expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+  const from = seen.length
+  // The review's result, before the old driver's next beat. Nobody holds the lease, so the relay takes its change at the revision it
+  // read; the fix prompt is a boundary, and its beat is refused: the kept lease alone never dispatches (spec §4).
+  await done($, turn(review('r1-review', 'FAIL', [P1])))
+  expect(seen.slice(from).map(one => `${one.op}${one.at} ${one.status}`)).toEqual(['read@ 200', 'commit@ 200', 'beat@ 409', 'log@ 200'])
+  expect(w.run).toBeNull()
+  expect(w.prompts).toHaveLength(prompts)
+  expect(w.spawned).toHaveLength(spawned)
+  expect(seen.at(-1)?.text).toContain('stood down')
+  // It stays stood down: no later beat, and it never claims the broken lease back.
+  const stood = seen.length
+  await w.clock.advance(125_000)
+  expect(seen).toHaveLength(stood)
+  expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+  expect(w.prompts).toHaveLength(prompts)
+  expect(w.spawned).toHaveLength(spawned)
+})
+
+test('an admin\'s breakLease while a step runs: the ticker\'s next beat is lost (409), and the old driver stands down without claiming it back (#50)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen } = relayed(on)
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'FAIL', [P1])))
+  expect(w.run?.status).toBe('running')
+  const prompts = w.prompts.length
+  const spawned = w.spawned.length
+  expect(await breakLease(fake)).toBe(200)
+  const from = seen.length
+  await w.clock.advance(125_000)
+  expect(seen.slice(from).map(one => `${one.op}${one.at} ${one.status}`)).toEqual(['beat@ 409', 'log@ 200'])
+  expect(w.run).toBeNull()
+  expect(w.prompts).toHaveLength(prompts)
+  expect(w.spawned).toHaveLength(spawned)
+  expect(fake.objects.get(OBJECT)?.lease).toBeNull()
 })
 
 test('a headless second session never takes a live lease; an interactive one by the same principal does', { timeoutMs: 15_000 }, async ($, on) => {
