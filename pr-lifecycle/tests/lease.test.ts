@@ -218,6 +218,64 @@ test('an admin\'s breakLease while a step runs: the ticker\'s next beat is lost 
   expect(fake.objects.get(OBJECT)?.lease).toBeNull()
 })
 
+/** A pre-PR review blocked on R1-1, then resumed by the person: the fix prompt waits in the run's outbox for the ticker (R63). */
+async function toOutbox($: Dispatch): Promise<void> {
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'FAIL', [P1])))
+  await done($, turn('Tried.'))
+  await done($, turn('Tried.'))
+  await say($, 'resume')
+}
+
+test('a take while the ticker\'s beat is on its way: the next tick stands the driver down, and the prompt its outbox held is not sent (#50, R114)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen, after, takeAs2 } = relayed(on)
+  const clock = w.clock as unknown as MockClock
+  await toOutbox($)
+  expect(w.run?.outbox).toContain('resumed on the same head')
+  const prompts = w.prompts.length
+  const from = seen.length
+  // The first tick's beat is acknowledged (200); session 2 takes the lease while that answer is still on its way to session 1.
+  let took: number | undefined
+  after.fn = async one => {
+    if (one.op !== 'beat' || took !== undefined) return
+    took = await takeAs2()
+    await clock.sleep(1500)
+  }
+  await w.clock.advance(5000)
+  after.fn = undefined
+  expect(took).toBe(200)
+  // The second tick's beat is refused and stands session 1 down. The first tick then goes on with the run it read before: it has no
+  // run left to cross a boundary for, and sends nothing.
+  expect(seen.slice(from).map(one => `${one.op}${one.at} ${one.status}`)).toEqual(['beat@ 200', 'beat@ 409', 'log@ 200'])
+  expect(w.run).toBeNull()
+  expect(w.prompts).toHaveLength(prompts)
+  expect(fake.objects.get(OBJECT)?.lease?.holder).toBe('session-2')
+})
+
+test('a stop while the ticker reads the owner: the prompt the stopped run\'s outbox held is not sent, on the local backend either (#50, R114)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake } = relayed(on, false)
+  await toOutbox($)
+  expect(w.run?.outbox).toContain('resumed on the same head')
+  const prompts = w.prompts.length
+  // The person stops the run while the first tick, which already read it with its outbox, checks who owns the record.
+  let isStopped = false
+  w.beforeRead = async key => {
+    if (key !== OWNER || isStopped) return
+    isStopped = true
+    await say($, 'stop')
+  }
+  await w.clock.advance(3000)
+  w.beforeRead = undefined
+  expect(isStopped).toBe(true)
+  expect(w.run?.status).toBe('stopped')
+  // The agent hears of the stop, and nothing of the fix step it ended.
+  const sent = w.prompts.slice(prompts)
+  expect(sent).toHaveLength(1)
+  expect(sent[0]).toContain('the person stopped the gate')
+  expect(sent.filter(one => one.includes('resumed on the same head'))).toEqual([])
+  expect(fake.calls).toEqual([])
+})
+
 test('a headless second session never takes a live lease; an interactive one by the same principal does', { timeoutMs: 15_000 }, async ($, on) => {
   const { w, fake, seen } = relayed(on)
   await $.tool.call(createPr)

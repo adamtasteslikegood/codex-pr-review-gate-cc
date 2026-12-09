@@ -2667,9 +2667,10 @@ async function startLateTriage($: Engine, rec: LifecycleRecord): Promise<void> {
  */
 async function askTriage($: Engine, id: string, text: string): Promise<void> {
   // Another session runs this record (#13): this one sends its agent nothing.
-  // An action boundary (Task 8): an agent turn.
+  // An action boundary (Task 8): an agent turn. A run that ended, stood down or was replaced since the caller read it has no boundary
+  // to cross, and its prompt is not sent (R114): a tick that waited on its beat must not send what the next tick stood down from.
   const run = await getRun($)
-  if (run !== null && run.id === id && !(await boundary($, run))) return
+  if (run === null || run.id !== id || run.status !== 'running' || !(await boundary($, run))) return
   void $.prompt
     .submit({ text })
     .then(async entered => {
