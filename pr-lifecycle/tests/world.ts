@@ -178,8 +178,8 @@ export type World = {
     apps?: Record<string, number>
     /** The rows `gh pr checks` shows where it shows fewer than `checks`: it has one row for a name two apps ran (R110). */
     checksShown?: object[]
-    /** The PR's rollup (`gh api graphql`, R110) fails, as a 502 would. */
-    isRollupBroken?: boolean
+    /** The PR's rollup (`gh api graphql`, R110) fails, as a 502 would; 'malformed' answers a page that names the head but lists no rows. */
+    isRollupBroken?: boolean | 'malformed'
     /** The commit the PR's rollup answers for, when a push landed after the PR was read; undefined is `prHead`. */
     rollupHead?: string
     /** `GET .../commits/<sha>/status` fails, as a 502 would. */
@@ -558,7 +558,7 @@ export function world(on: On): World {
             creator: one.creator ?? null,
           })),
         ]
-        const contexts = { nodes, pageInfo: { hasNextPage: false, endCursor: null } }
+        const contexts = { nodes: w.gh.isRollupBroken === 'malformed' ? {} : nodes, pageInfo: { hasNextPage: false, endCursor: null } }
         const commit = { oid: w.gh.rollupHead ?? w.gh.prHead, statusCheckRollup: { contexts } }
         return out(JSON.stringify({ data: { repository: { pullRequest: { commits: { nodes: [{ commit }] } } } } }))
       }

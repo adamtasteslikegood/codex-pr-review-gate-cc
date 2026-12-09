@@ -4060,6 +4060,9 @@ test('R110: when who reported a bound check cannot be read, the merge is held in
   expect(isHeld(held)).toBe(true)
   expect(held.deny ?? '').toContain('gh api graphql: gh: Server Error (HTTP 502)')
   expect(held.deny ?? '').toContain('lint')
+  // A page that answers for the head but lists no rows is unreadable too, not a head with no checks (PR #68 review).
+  w.gh.isRollupBroken = 'malformed'
+  expect((await $.tool.call(merge)).deny ?? '').toContain('gh api graphql returned a payload that does not parse')
   w.gh.isRollupBroken = false
   expect(isHeld(await $.tool.call(merge))).toBe(false)
 })

@@ -24,8 +24,11 @@ export type Feedback = {
   association?: string
 }
 
-/** A reported check. `app` is the id of the GitHub App behind a check run (R110); a commit status read here carries none. */
-export type Check = { name: string; status: string; conclusion: string | null; app?: number }
+/**
+ * A reported check. `app` is the id of the GitHub App behind a check run (R110). A commit status read here carries none, and is
+ * marked `isStatus` where the two reads are joined, so a check run GitHub names no app for is not taken for one.
+ */
+export type Check = { name: string; status: string; conclusion: string | null; app?: number; isStatus?: boolean }
 
 /** A check a base requires (R86), and the GitHub App that must report it where the rule names one (R110). */
 export type RequiredCheck = { context: string; app?: number }
@@ -432,12 +435,12 @@ export function collectionDone(input: CollectInput): { isDone: boolean; isComple
   const isOnHead = (one: Feedback): boolean => (one.head === undefined ? one.at >= input.headAt : one.head === input.head)
   const covered = [...new Set(input.feedback.filter(one => counts(one) && isOnHead(one)).map(one => one.reviewer))]
   const finished = new Set(input.checks.filter(one => one.status === 'completed').map(one => one.name))
-  // A check run from another app does not finish a check its rule binds to an app (R110). A commit status carries no app in this
-  // read, so it finishes one by name: this only ends the wait, and the standing still asks who posted it.
+  // A check run from another app, or from none GitHub names, does not finish a check its rule binds to an app (R110). A commit
+  // status carries no app in this read, so it finishes one by name: this only ends the wait, and the standing still asks who posted it.
   const isFinished = (one: RequiredCheck): boolean =>
     one.app === undefined
       ? finished.has(one.context)
-      : input.checks.some(check => check.name === one.context && check.status === 'completed' && (check.app === undefined || check.app === one.app))
+      : input.checks.some(check => check.name === one.context && check.status === 'completed' && (check.isStatus === true || check.app === one.app))
   const required: readonly (string | RequiredCheck)[] =
     input.required === undefined || input.required === 'unknown' ? [...new Set(input.checks.map(one => one.name))] : input.required
   const requested = input.requested ?? []
@@ -955,8 +958,8 @@ export function readPrAction(tool: string, input: Record<string, unknown>): PrAc
 /**
  * The checks a base requires (R86): each `required_status_checks` rule of `gh api repos/<slug>/rules/branches/<base>`, plus classic
  * protection's `contexts` and `checks[].context` when given. undefined when either payload can't be parsed: every check then counts as required.
- * Each keeps the app its rule names (R110): a ruleset entry's `integration_id`, a classic check's `app_id`. Absent, null and classic's
- * -1 ("any app") name none; any other value that is not a positive whole number is a malformed payload.
+ * Each keeps the app its rule names (R110): a ruleset entry's `integration_id`, a classic check's `app_id`. Absent, null and, in
+ * classic protection only, -1 ("any app") name none; any other value that is not a positive whole number is a malformed payload.
  */
 export function readRequiredChecks(rules: string, protection: string | undefined): RequiredCheck[] | undefined {
   let listed: unknown
@@ -967,9 +970,10 @@ export function readRequiredChecks(rules: string, protection: string | undefined
   }
   if (!Array.isArray(listed)) return undefined
   const out: RequiredCheck[] = []
-  // undefined is "any app"; 'malformed' fails the whole read, as an entry that names no check does.
-  const appOf = (id: unknown): number | undefined | 'malformed' =>
-    id === undefined || id === null || id === -1 ? undefined : typeof id === 'number' && Number.isInteger(id) && id > 0 ? id : 'malformed'
+  // undefined is "any app"; 'malformed' fails the whole read, as an entry that names no check does. -1 is classic protection's
+  // own word for "any app": in a ruleset it is no app's id, so it is malformed there (PR #68 review).
+  const appOf = (id: unknown, isClassic = false): number | undefined | 'malformed' =>
+    id === undefined || id === null || (isClassic && id === -1) ? undefined : typeof id === 'number' && Number.isInteger(id) && id > 0 ? id : 'malformed'
   for (const rule of listed) {
     // Every rule GitHub lists names its type: a row that is not an object, or has no type, is malformed (gate R1-7).
     if (typeof rule !== 'object' || rule === null || typeof (rule as { type?: unknown }).type !== 'string') return undefined
@@ -1009,7 +1013,7 @@ export function readRequiredChecks(rules: string, protection: string | undefined
     for (const one of Array.isArray(body.checks) ? (body.checks as unknown[]) : []) {
       const context = typeof one === 'object' && one !== null ? (one as { context?: unknown }).context : undefined
       if (typeof context !== 'string') return undefined
-      const app = appOf((one as { app_id?: unknown }).app_id)
+      const app = appOf((one as { app_id?: unknown }).app_id, true)
       if (app === 'malformed') return undefined
       out.push({ context, ...(app === undefined ? {} : { app }) })
     }
@@ -1070,9 +1074,14 @@ export function readSources(text: string): { heads: string[]; sources: Source[] 
     const oid = str(head?.oid)
     if (oid === undefined) throw new Error(UNREADABLE)
     heads.add(oid)
-    const nodes = head?.statusCheckRollup?.contexts?.nodes
-    for (const node of Array.isArray(nodes) ? (nodes as (Row | null)[]) : []) {
+    // A head with no checks has a null rollup. One that is there lists its rows: a page that doesn't is not half an answer, since
+    // the rows it hid may be the failing ones (PR #68 review).
+    const rollup = head?.statusCheckRollup
+    const nodes = rollup === null ? [] : rollup?.contexts?.nodes
+    if (!Array.isArray(nodes)) throw new Error(UNREADABLE)
+    for (const node of nodes as (Row | null)[]) {
       if (node === null) continue
+      if (typeof node !== 'object') throw new Error(UNREADABLE)
       if (node.__typename === 'StatusContext') {
         const creator = node.creator as Row | null | undefined
         const bot = creator?.__typename === 'Bot' ? str(creator.login)?.replace(/\[bot\]$/, '') : undefined

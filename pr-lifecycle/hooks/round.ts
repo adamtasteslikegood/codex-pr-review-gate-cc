@@ -2148,7 +2148,7 @@ async function fetchFeedback($: Engine, rec: LifecycleRecord): Promise<Fetched> 
   if (!status.isOk) await logEvent($, rec.root, rec.branch, 'check', `could not read commit statuses: ${status.err.slice(0, 160)}; check runs only`)
   else {
     try {
-      statuses = readStatuses(status.out)
+      statuses = readStatuses(status.out).map(one => ({ ...one, isStatus: true }))
     } catch {
       await logEvent($, rec.root, rec.branch, 'check', 'could not read commit statuses: unreadable JSON from gh; check runs only')
     }

@@ -636,6 +636,8 @@ test('R110: a required check keeps the app its rule names; absent, null and clas
     { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'check', integration_id: 15368 }, { context: 'check', integration_id: 7 }] } },
   ])
   expect(readRequiredChecks(twice, JSON.stringify({ contexts: [], checks: [{ context: 'check', app_id: 15368 }] }))).toEqual([{ context: 'check', app: 15368 }, { context: 'check', app: 7 }])
+  // -1 is classic protection's word alone: in a ruleset it is no app's id (PR #68 review).
+  expect(readRequiredChecks(JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'check', integration_id: -1 }] } }]), undefined)).toBeUndefined()
   // An app that is not a positive whole number is a malformed payload, not "any app": every check then counts as required.
   for (const bad of ['15368', 0, -2, 1.5, {}, true]) {
     const one = JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'check', integration_id: bad }] } }])
@@ -657,8 +659,12 @@ test('R110: a check run keeps its app, and another app\'s run does not finish a 
   // By name, as before, where the rule names no app.
   expect(collectionDone({ ...at, required: [{ context: 'check' }], checks: [from(99)] })).toMatchObject({ isDone: true, isComplete: true })
   // A commit status carries no app in this read: it ends the wait by name, and the standing asks who posted it.
-  const status = readStatuses(JSON.stringify({ statuses: [{ context: 'check', state: 'success' }] }))
+  const status = readStatuses(JSON.stringify({ statuses: [{ context: 'check', state: 'success' }] })).map(one => ({ ...one, isStatus: true }))
   expect(collectionDone({ ...at, required: bound, checks: status })).toMatchObject({ isDone: true, isComplete: true })
+  // A check run GitHub names no app for is not a commit status: it does not end the wait for the bound app (PR #68 review).
+  const nameless = readCheckRuns(JSON.stringify({ check_runs: [{ name: 'check', status: 'completed', conclusion: 'success', app: null }] }))
+  expect(collectionDone({ ...at, required: bound, checks: nameless })).toMatchObject({ isDone: false, missing: ['check'] })
+  expect(collectionDone({ ...at, required: bound, checks: [...nameless, ...status] })).toMatchObject({ isDone: true, isComplete: true })
 })
 
 test('R110: the rollup reads each check with its source, by gh pr checks\'s buckets, the latest run of a name per workflow, event and app', async () => {
@@ -720,6 +726,10 @@ test('R110: the rollup reads each check with its source, by gh pr checks\'s buck
   // Each page names the commit it answered for: two commits mean a push landed between pages, and a page without one is not the rollup.
   expect(readSources(page([passed]) + page([queued], 'bbb')).heads).toEqual(['aaa', 'bbb'])
   expect(() => readSources(head(null, null))).toThrow()
+  // A page whose rollup is there but lists no rows is not half an answer: the rows it hid may be the failing ones (PR #68 review).
+  for (const bad of [{ contexts: { nodes: {} } }, { contexts: {} }, {}, { contexts: { nodes: ['x'] } }]) {
+    expect(() => readSources(page([passed]) + head(bad))).toThrow()
+  }
   expect(readSources('').heads).toEqual([])
   expect(() => readSources(JSON.stringify({ data: { repository: { pullRequest: null } } }))).toThrow()
   expect(() => readSources(JSON.stringify({ message: 'Bad credentials' }))).toThrow()
