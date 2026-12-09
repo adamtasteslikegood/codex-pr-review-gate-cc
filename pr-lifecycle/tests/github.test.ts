@@ -150,6 +150,17 @@ test('with a roster, only its reviewers cover the head', async () => {
   expect(collectionDone({ ...base, roster, feedback: [fb('claude[bot]', 'b'), fb('netlify[bot]', 'b')], checks: [], now: 60_000 }).covered).toEqual(['claude[bot]'])
 })
 
+test('#24: a roster reviewer\'s comment with no commit covers the head from the head\'s time on, whenever collection began', async () => {
+  const roster = { reviewers: ['claude[bot]'], checks: [], requestReview: [], trusted: [] }
+  const said = (at: number) => ({ id: 'comment:31', kind: 'comment' as const, reviewer: 'claude[bot]', body: '', at, isFinding: false })
+  // The head reached the PR at 100; collection began (again) at 5,000, long after the comment.
+  const resumed = { ...base, roster, required: [] as string[], checks: [], headAt: 100, startedAt: 5_000, lastArrivalAt: 5_000, now: 5_030 }
+  expect(collectionDone({ ...resumed, feedback: [said(100)] })).toMatchObject({ isDone: true, isComplete: true, covered: ['claude[bot]'] })
+  expect(collectionDone({ ...resumed, feedback: [said(4_000)] })).toMatchObject({ isDone: true, isComplete: true, covered: ['claude[bot]'] })
+  // A comment from before the head reached the PR is about an older head.
+  expect(collectionDone({ ...resumed, feedback: [said(99)] })).toMatchObject({ isDone: false, missing: ['claude[bot]'], covered: [] })
+})
+
 test('without a roster, an issue comment (a deploy-preview bot) does not cover the head; a review or inline comment does', async () => {
   const comment = { id: 'comment:1', kind: 'comment' as const, reviewer: 'netlify[bot]', body: 'Preview ready', at: 10, isFinding: true }
   const inline = { id: 'inline:2', kind: 'inline' as const, reviewer: 'copilot', body: 'x', head: 'b', at: 10, isFinding: true }

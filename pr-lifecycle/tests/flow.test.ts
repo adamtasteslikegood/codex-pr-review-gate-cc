@@ -4795,6 +4795,110 @@ test('#24 (17): a re-request for a head is remembered across stop and resume: no
   expect(w.gh.requests).toHaveLength(1)
 })
 
+// ------------------------------------------------- #24: each way a collection meets a head, and the lookup's fallbacks
+
+test('#24 (18): a new head seen mid-collection: a roster comment since its push covers it, and the next round\'s collection ends on its first poll', async ($, on) => {
+  const w = world(on)
+  w.git.roster = roster
+  w.gh.pushes = [pushed(A, 10)]
+  await adoptAt($, w, 20)
+  await w.clock.advance(30_000)
+  expect((await runOf(w)).activity).toBe('waiting on claude[bot]')
+  // B is pushed at 52 and the reviewer comments on it at 56, both before the poll at 60 that first sees B and ends the round on A.
+  w.gh.prHead = B
+  w.git.head = B
+  w.gh.pushes = [pushed(A, 10), pushed(B, 52)]
+  w.gh.issueComments = [remark(31, 56)]
+  await w.clock.advance(10_000)
+  const next = await runOf(w)
+  expect([next.round, next.roundStartHead, next.phase]).toEqual([2, B, 'collect'])
+  // The next round's collection began at 60, after the comment; the head's time is its push, so the comment still covers it.
+  expect(next.collect).toMatchObject({ startedAt: 60_000, polledAt: 0, headAt: 52_000 })
+  await w.clock.advance(30_000)
+  const rec = await recordOf(w)
+  expect(rec.headArrival).toMatchObject({ head: B, at: 52_000, isPushTime: true })
+  expect(rec.phase).toBe('ready')
+  expect(rec.rounds.at(-1)?.evidence).toEqual([{ source: 'github', reviewer: 'claude[bot]', head: B, isComplete: true }])
+})
+
+test('#24 (19): a head the round\'s first poll finds on the PR takes its own push time: a comment before that push does not cover it, one since does', async ($, on) => {
+  const w = world(on)
+  w.git.roster = roster
+  w.gh.pushes = [pushed(A, 10)]
+  await adoptAt($, w, 20)
+  expect((await runOf(w)).collect?.headAt).toBe(10_000)
+  // B is pushed at 24, before the round first looks; the comment at 22 is about A.
+  w.gh.prHead = B
+  w.git.head = B
+  w.gh.pushes = [pushed(A, 10), pushed(B, 24)]
+  w.gh.issueComments = [remark(31, 22)]
+  await w.clock.advance(30_000)
+  const first = await runOf(w)
+  expect([first.roundStartHead, first.phase, first.activity]).toEqual([B, 'collect', 'waiting on claude[bot]'])
+  expect(first.collect?.headAt).toBe(24_000)
+  expect((await recordOf(w)).headArrival).toMatchObject({ head: B, at: 24_000, isPushTime: true })
+  w.gh.issueComments = [remark(31, 22), remark(32, 26)]
+  await w.clock.advance(30_000)
+  expect((await recordOf(w)).phase).toBe('ready')
+})
+
+test('#24 (20): the lookup fails at a resume: the push time stored before the stop stands, and a comment since the push covers the head on the first poll', async ($, on) => {
+  const w = world(on)
+  w.git.roster = roster
+  w.gh.pushes = [pushed(A, 1)]
+  await toPost($, w)
+  await $.command.run(cmd('stop'))
+  w.gh.isActivityBroken = true
+  w.gh.issueComments = [remark(31, 61)]
+  await w.clock.advance(60 * 60_000)
+  await $.command.run(cmd('resume'))
+  expect((await runOf(w)).collect?.headAt).toBe(1000)
+  await w.clock.advance(30_000)
+  const rec = await recordOf(w)
+  expect(rec.headArrival).toMatchObject({ head: A, at: 1000, isPushTime: true })
+  expect(rec.phase).toBe('ready')
+  expect(w.gh.requests).toEqual([])
+})
+
+test('#24 (21): the lookup never answers: the time the gate first saw the head stands over a resume, and a comment since then covers it with no guess', async ($, on) => {
+  const w = world(on)
+  w.git.roster = '{"reviewers":["alice"],"requestReview":["alice"],"checks":[]}'
+  w.gh.isActivityBroken = true
+  await toPost($, w)
+  expect((await recordOf(w)).headArrival).toMatchObject({ head: A, at: 1000, isPushTime: false })
+  await $.command.run(cmd('stop'))
+  w.gh.issueComments = [remark(31, 61, 'alice')]
+  await w.clock.advance(60 * 60_000)
+  await $.command.run(cmd('resume'))
+  expect((await runOf(w)).collect?.headAt).toBe(1000)
+  await w.clock.advance(30_000)
+  const rec = await recordOf(w)
+  expect(rec.headArrival).toMatchObject({ head: A, at: 1000, isPushTime: false })
+  expect(rec.phase).toBe('ready')
+  // The comment is after the first sight, so nothing is guessed: no re-request, no counted comment.
+  expect(w.gh.requests).toEqual([])
+  expect((await logOf(w)).some(one => one.includes('may predate') || one.includes('counted for'))).toBe(false)
+})
+
+test('#24 (22): the lookup answers with no push of the head: the time the gate first saw it stands, at a start and over a resume', async ($, on) => {
+  const w = world(on)
+  w.git.roster = roster
+  w.gh.pushes = []
+  w.gh.commitDate = iso(10)
+  // A comment from before the gate first saw the head counts, and the log says it was a guess.
+  w.gh.issueComments = [remark(31, 120)]
+  await adoptAt($, w, 600)
+  expect((await recordOf(w)).headArrival).toMatchObject({ head: A, at: 600_000, isPushTime: false })
+  expect((await runOf(w)).collect?.headAt).toBe(600_000)
+  await $.command.run(cmd('stop'))
+  await w.clock.advance(60 * 60_000)
+  await $.command.run(cmd('resume'))
+  expect((await runOf(w)).collect?.headAt).toBe(600_000)
+  await w.clock.advance(30_000)
+  expect((await recordOf(w)).phase).toBe('ready')
+  expect(await logOf(w)).toContain('claude[bot]: comment at 1970-01-01T00:02:00Z counted for aaaaaaa; GitHub gave no push time')
+})
+
 test('R89: a pending review request holds the round until that reviewer reviews the head', async ($, on) => {
   const w = world(on)
   w.git.roster = roster
@@ -5301,6 +5405,32 @@ test('R88: a head pushed during a mid-collection turn gets its arrival noted by 
   await done($, triaged('r2-triage', [{ id: 'G2-1', action: 'fixed', severity: 'P1', note: 'parameterised', replyId: '991' }]))
   // The next round's collection keeps the first sight, not its own start, as the head's arrival.
   expect((await recordOf(w)).headArrival).toMatchObject({ head: 'e'.repeat(40), at: seenAt })
+})
+
+test('R88 with #24: a head a mid-collection turn pushed keeps its push time into the next round: a roster comment posted while Codex checks the fix covers it on the first poll', async ($, on) => {
+  const w = world(on)
+  const E = 'e'.repeat(40)
+  await toMidTurn($, w)
+  // The turn pushes E at 70; the poll at 91 sees it on the PR.
+  w.git.head = E
+  w.gh.prHead = E
+  w.gh.pushes = [pushed(E, 70)]
+  await w.clock.advance(30_000)
+  expect((await recordOf(w)).headArrival).toMatchObject({ head: E, at: 70_000, isPushTime: true })
+  // The reviewer comments on E at 95, and ci finishes on it, before the turn and Codex's check of the fix are over.
+  w.gh.issueComments = [remark(31, 95)]
+  w.gh.checks = [{ name: 'ci', status: 'completed', conclusion: 'success' }]
+  await done($, triaged('r2-triage', [{ id: 'G2-1', action: 'fixed', severity: 'P1', note: 'parameterised', replyId: '991' }]))
+  expect((await runOf(w)).phase).toBe('verify')
+  await w.clock.advance(120_000)
+  await done($, accept('r2-verify', w))
+  const next = await runOf(w)
+  expect([next.round, next.phase, next.roundStartHead]).toEqual([3, 'collect', E])
+  expect(next.collect?.startedAt).toBeGreaterThan(95_000)
+  expect(next.collect?.headAt).toBe(70_000)
+  await w.clock.advance(30_000)
+  expect((await runOf(w)).phase).not.toBe('collect')
+  expect((await runOf(w)).evidence).toEqual(expect.arrayContaining([expect.objectContaining({ reviewer: 'claude[bot]', head: E, isComplete: true })]))
 })
 
 test('R88: a mid-collection turn that never answers goes back to collecting once; a second timeout in the round stops it', { options: { stepTimeoutMinutes: 1 } }, async ($, on) => {
