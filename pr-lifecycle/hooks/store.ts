@@ -1338,6 +1338,9 @@ export async function ledgerCall(
       return answer
     }
     await payOwed($, root, branch, shared.relay)
+    // A 423 is the lease's (`fileAdopt`: only its holder adopts): this session's kept lease is gone, so its next ownership check
+    // reads the relay (spec §4, R114).
+    if (answer.status === 423) await dropLease($, root, branch)
     return answer
   })
 }

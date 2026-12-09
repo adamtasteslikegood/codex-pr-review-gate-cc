@@ -1638,6 +1638,8 @@ async function beginFix($: Engine, id: string, notes: string | undefined, kind: 
   }
   // Another session runs this record (#13): this one sends its agent nothing. An action boundary (Task 8): an agent turn.
   if (!(await boundary($, opened))) return
+  // The boundary is awaited: a stop or a stand-down that landed during it ended the run, and its prompt with it (R114).
+  if (!(await isRunning($, id))) return
   // The prompt waits for the session to go idle. The step is armed by the main-loop turn that starts with this prompt
   // (`onTurnStart`, R51), so a turn already running when the findings came in is never read as the fix.
   void $.prompt
@@ -1695,10 +1697,13 @@ async function beginCollect($: Engine, id: string): Promise<void> {
   $.ui.status(`pr-gate r${opened.round}: waiting on reviewers`)
 }
 
-/** Asks a requestReview reviewer to review the PR again: the POST to `requested_reviewers` (1.4.0). A failed or hung request is logged, never a stop. */
-async function askAgain($: Engine, rec: LifecycleRecord, who: string): Promise<void> {
+/**
+ * Asks a requestReview reviewer to review the PR again: the POST to `requested_reviewers` (1.4.0). A failed or hung request is logged,
+ * never a stop. False when its action boundary was lost: this session stood down and asked nobody (R114).
+ */
+async function askAgain($: Engine, rec: LifecycleRecord, who: string): Promise<boolean> {
   // An action boundary (Task 8): a gh write.
-  if (!(await boundary($, rec))) return
+  if (!(await boundary($, rec))) return false
   const args = ['gh', 'api', '-X', 'POST', `repos/${rec.slug ?? ''}/pulls/${rec.pr ?? ''}/requested_reviewers`, '-f', `reviewers[]=${who}`]
   let why: string | undefined
   try {
@@ -1708,6 +1713,7 @@ async function askAgain($: Engine, rec: LifecycleRecord, who: string): Promise<v
     why = error instanceof Error ? error.message.slice(0, 160) : 'the request failed'
   }
   if (why !== undefined) await logEvent($, rec.root, rec.branch, 'head', `could not ask ${who} to review again: ${why}`)
+  return true
 }
 
 type HeadArrival = NonNullable<LifecycleRecord['headArrival']>
@@ -1842,8 +1848,10 @@ async function guessCover($: Engine, rec: LifecycleRecord, roster: Roster, arriv
       const name = nameOf(one)
       if (name !== undefined) {
         if (asked.has(name)) continue
+        // A boundary this session lost (R114): it stood down, so the pass ends here. With its run gone, the next reviewer's boundary
+        // would pass on a lease nobody holds, and nothing was asked that a log line or the record could say was.
+        if (!(await askAgain($, rec, name))) return cover
         asked.add(name)
-        await askAgain($, rec, name)
         await logEvent($, rec.root, rec.branch, 'head', `${one.reviewer}: comment at ${isoOf(one.at)} may predate ${head.slice(0, 7)}; asked again`)
       } else {
         counted.add(one.id)
@@ -2751,9 +2759,12 @@ async function startLateTriage($: Engine, rec: LifecycleRecord): Promise<void> {
  */
 async function askTriage($: Engine, id: string, text: string): Promise<void> {
   // Another session runs this record (#13): this one sends its agent nothing.
-  // An action boundary (Task 8): an agent turn.
+  // An action boundary (Task 8): an agent turn. A run that ended, stood down or was replaced since the caller read it has no boundary
+  // to cross, and its prompt is not sent (R114): a tick that waited on its beat must not send what the next tick stood down from.
   const run = await getRun($)
-  if (run !== null && run.id === id && !(await boundary($, run))) return
+  if (run === null || run.id !== id || run.status !== 'running' || !(await boundary($, run))) return
+  // The boundary is awaited: a stop or a stand-down that landed during it ended the run, and its prompt with it (R114).
+  if (!(await isRunning($, id))) return
   void $.prompt
     .submit({ text })
     .then(async entered => {

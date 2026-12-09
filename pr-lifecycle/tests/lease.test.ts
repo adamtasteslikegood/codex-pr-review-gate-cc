@@ -4,12 +4,12 @@ import type { HttpInit, HttpResponse } from 'claude-code'
 
 import { newRecord } from '../hooks/lifecycle'
 import { isKeptBy, isOwnedElsewhere, isStoodDownBy, setSession } from '../hooks/round'
-import { beatLease, claimLease, forgetLeases, forgetOptIns, readLease, recordKey, saveRecord, StaleRecord, updateRecord } from '../hooks/store'
+import { beatLease, claimLease, forgetLeases, forgetOptIns, ledgerCall, readLease, recordKey, saveRecord, StaleRecord, updateRecord } from '../hooks/store'
 import type { LifecycleRecord } from '../types'
 import { PRINCIPALS } from './contract'
 import { fakeRelay, HEADERS_OF } from './relay-fake'
 import type { FakeRelay } from './relay-fake'
-import { createPr, done, P1, review, turn, world } from './world'
+import { createPr, done, P1, review, TRAILER, turn, world } from './world'
 import type { World } from './world'
 
 // #29 Part B, Task 8 (R100, R105): the driver holds the relay's lease. It beats every 60 s and at each action boundary (an agent
@@ -21,6 +21,9 @@ const SHARED = JSON.stringify({ sharedStore: { url: URL_, aud: 'aud-tag' } })
 const SLUG = 'me/repo'
 const OBJECT = `${SLUG}@feat/x`
 const PATH = `/v1/${SLUG}/branch/feat%2Fx`
+/** The object of PR 1, where the record is once its PR is open (R103). */
+const PR_OBJECT = `${SLUG}#1`
+const PR_PATH = `/v1/${SLUG}/1`
 const KEY = recordKey('/repo', 'feat/x')
 const OWNER = `${KEY}:owner`
 const { ADAM, CODEX } = PRINCIPALS
@@ -88,6 +91,11 @@ function relayed(on: Parameters<typeof world>[0], isShared = true): Relayed {
 
 const reals = new WeakMap<FakeRelay, Fetch>()
 const realOf = (fake: FakeRelay): Fetch => reals.get(fake) as Fetch
+/** One call as Adam (the fake's admin) straight to the relay's route, from no checkout's mod: its status. */
+const asAdam = async (fake: FakeRelay, path: string, body: Record<string, unknown>): Promise<number> =>
+  (await realOf(fake)(`${URL_}${path}`, { method: 'POST', headers: { ...HEADERS_OF.ADAM, 'content-type': 'application/json' }, body: JSON.stringify(body) })).status
+/** An admin's `breakLease` of the lease on the object at `path`: the branch's, unless a test names the PR's. */
+const breakLease = (fake: FakeRelay, path = PATH): Promise<number> => asAdam(fake, path, { op: 'breakLease' })
 
 /** The lease secret a session of this checkout sends. */
 const secretOf = (w: World, sessionId = 'session-1'): string | undefined => w.store.get(`relay-secret:${sessionId}`) as string | undefined
@@ -163,6 +171,214 @@ test('a take between the driver\'s change and its next boundary: that beat is lo
   expect(seen.slice(at).find(one => one.op === 'beat')?.status).toBe(409)
   expect(w.prompts).toHaveLength(prompts)
   expect(w.run).toBeNull()
+})
+
+test('an admin\'s breakLease right after the old driver\'s beat: its next boundary beat is lost (409), it stands down, and nothing is dispatched (#50)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen, after } = relayed(on)
+  await $.tool.call(createPr)
+  const spawned = w.spawned.length
+  const prompts = w.prompts.length
+  // Adam breaks the lease the moment the ticker's beat lands: the old driver's kept lease still says "mine" for two minutes.
+  let broke: number | undefined
+  after.fn = async one => {
+    if (one.op !== 'beat' || one.status !== 200 || broke !== undefined) return
+    broke = await breakLease(fake)
+  }
+  await w.clock.advance(61_000)
+  after.fn = undefined
+  expect(broke).toBe(200)
+  expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+  const from = seen.length
+  // The review's result, before the old driver's next beat. Nobody holds the lease, so the relay takes its change at the revision it
+  // read; the fix prompt is a boundary, and its beat is refused: the kept lease alone never dispatches (spec §4).
+  await done($, turn(review('r1-review', 'FAIL', [P1])))
+  expect(seen.slice(from).map(one => `${one.op}${one.at} ${one.status}`)).toEqual(['read@ 200', 'commit@ 200', 'beat@ 409', 'log@ 200'])
+  expect(w.run).toBeNull()
+  expect(w.prompts).toHaveLength(prompts)
+  expect(w.spawned).toHaveLength(spawned)
+  expect(seen.at(-1)?.text).toContain('stood down')
+  // It stays stood down: no later beat, and it never claims the broken lease back.
+  const stood = seen.length
+  await w.clock.advance(125_000)
+  expect(seen).toHaveLength(stood)
+  expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+  expect(w.prompts).toHaveLength(prompts)
+  expect(w.spawned).toHaveLength(spawned)
+})
+
+test('an admin\'s breakLease while a step runs: the ticker\'s next beat is lost (409), and the old driver stands down without claiming it back (#50)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen } = relayed(on)
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'FAIL', [P1])))
+  expect(w.run?.status).toBe('running')
+  const prompts = w.prompts.length
+  const spawned = w.spawned.length
+  expect(await breakLease(fake)).toBe(200)
+  const from = seen.length
+  await w.clock.advance(125_000)
+  expect(seen.slice(from).map(one => `${one.op}${one.at} ${one.status}`)).toEqual(['beat@ 409', 'log@ 200'])
+  expect(w.run).toBeNull()
+  expect(w.prompts).toHaveLength(prompts)
+  expect(w.spawned).toHaveLength(spawned)
+  expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+})
+
+/** A pre-PR review blocked on R1-1, then resumed by the person: the fix prompt waits in the run's outbox for the ticker (R63). */
+async function toOutbox($: Dispatch): Promise<void> {
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'FAIL', [P1])))
+  await done($, turn('Tried.'))
+  await done($, turn('Tried.'))
+  await say($, 'resume')
+}
+
+const roster = (extra: Record<string, unknown>): string => JSON.stringify({ sharedStore: { url: URL_, aud: 'aud-tag' }, checks: [], ...extra })
+const triaged = (step: string) => turn(`ok\n${TRAILER}\n${JSON.stringify({ step, dispositions: [] })}`)
+
+/**
+ * A post-PR review blocked on a reviewer's P1 the agent left unanswered twice, then resumed by the person: the triage prompt waits
+ * in the run's outbox for the ticker (R37). The record is on PR 1's object.
+ */
+async function toPostOutbox($: Dispatch, w: World): Promise<void> {
+  w.git.roster = roster({ reviewers: ['claude[bot]'] })
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'PASS')))
+  await $.tool.call(createPr)
+  const head = w.gh.prHead
+  const at = '1970-01-01T00:01:00Z'
+  w.gh.comments = [{ id: 11, user: { login: 'claude[bot]' }, body: '**P1** SQL injection', path: 'src/app.ts', line: 4, commit_id: head, original_commit_id: head, created_at: at, html_url: 'u11' }]
+  w.gh.reviews = [{ id: 5, user: { login: 'claude[bot]' }, body: '', state: 'COMMENTED', commit_id: head, submitted_at: at }]
+  await w.clock.advance(30_000)
+  await done($, triaged('r2-triage'))
+  await w.clock.advance(1000)
+  await done($, triaged('r2-triage'))
+  await say($, 'resume')
+}
+
+test('a take while the ticker\'s beat is on its way: the next tick stands the driver down, and the triage prompt its outbox held is not sent (#50, R114)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen, after } = relayed(on)
+  const clock = w.clock as unknown as MockClock
+  await toPostOutbox($, w)
+  expect(w.run?.phase).toBe('triage')
+  expect(w.run?.outbox).toContain('resumed on the same head')
+  const prompts = w.prompts.length
+  const from = seen.length
+  // The first tick's beat is acknowledged (200); session 2 takes the lease while that answer is still on its way to session 1.
+  let took: number | undefined
+  after.fn = async one => {
+    if (one.op !== 'beat' || took !== undefined) return
+    took = await asAdam(fake, PR_PATH, { op: 'take', holder: 'session-2', secret: SECRET_2 })
+    await clock.sleep(1500)
+  }
+  await w.clock.advance(5000)
+  after.fn = undefined
+  expect(took).toBe(200)
+  // The second tick's beat is refused and stands session 1 down. The first tick then goes on with the run it read before: it has no
+  // run left to cross a boundary for, and sends nothing.
+  expect(seen.slice(from).map(one => `${one.op}${one.at} ${one.status}`)).toEqual(['beat# 200', 'beat# 409', 'log# 200'])
+  expect(w.run).toBeNull()
+  expect(w.prompts).toHaveLength(prompts)
+  expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe('session-2')
+})
+
+test('a boundary lost while asking reviewers again ends the pass: no other reviewer is asked, and nothing is logged or saved as asked (#50, R114)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen } = relayed(on)
+  // GitHub gives no push time, and two requestReview reviewers each left a comment that may predate the head (#24): both are asked again.
+  const iso = (s: number): string => new Date(s * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+  w.git.roster = roster({ reviewers: ['alice', 'bob'], requestReview: ['alice', 'bob'] })
+  w.gh.isActivityBroken = true
+  w.gh.commitDate = iso(10)
+  w.gh.issueComments = [120, 130].map((s, n) => ({ id: 31 + n, user: { login: ['alice', 'bob'][n] }, body: '', created_at: iso(s), html_url: `c${31 + n}` }))
+  // Adam breaks the lease just before the first request's boundary: at the record read that follows the head commit's date.
+  let broke: number | undefined
+  w.beforeRead = async key => {
+    if (key !== KEY || broke !== undefined || !w.gh.calls.some(one => one.includes('/commits/'))) return
+    broke = await breakLease(fake, PR_PATH)
+  }
+  await w.clock.advance(599_000)
+  w.gh.hasPr = true
+  await say($, '')
+  expect(w.run?.phase).toBe('collect')
+  const from = seen.length
+  await w.clock.advance(60_000)
+  w.beforeRead = undefined
+  expect(broke).toBe(200)
+  // The first request's beat is refused and the session stands down. With no run left, the second reviewer's boundary would read a
+  // free lease and pass: the pass ends before it.
+  const after = seen.slice(from)
+  expect(after.filter(one => one.op === 'beat').map(one => one.status)).toEqual([409])
+  expect(w.gh.requests).toEqual([])
+  expect(after.filter(one => one.op === 'log').map(one => one.text ?? '').filter(text => !text.includes('stood down'))).toEqual([])
+  expect(after.slice(after.findIndex(one => one.op === 'beat')).filter(one => one.op === 'commit')).toEqual([])
+  expect((w.store.get(KEY) as LifecycleRecord).headArrival?.asked ?? []).toEqual([])
+  expect(w.run).toBeNull()
+  expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
+})
+
+/**
+ * The person stops the run at the first read of the record's owner for which `isNow` holds, on the local backend: a stop that lands
+ * inside a step of the mod, which then goes on with what it read before.
+ */
+function stopAt($: Dispatch, w: World, isNow: () => boolean): { isStopped: () => boolean } {
+  let isStopped = false
+  w.beforeRead = async key => {
+    if (key !== OWNER || isStopped || !isNow()) return
+    isStopped = true
+    await say($, 'stop')
+  }
+  return { isStopped: () => isStopped }
+}
+
+/** After a stop, the agent hears of the stop and of nothing else: no prompt of the step it ended. */
+function expectOnlyTheStop(w: World, prompts: number): void {
+  expect(w.run?.status).toBe('stopped')
+  const sent = w.prompts.slice(prompts)
+  expect(sent).toHaveLength(1)
+  expect(sent[0]).toContain('the person stopped the gate')
+}
+
+test('a stop while the ticker reads the owner: the prompt the stopped run\'s outbox held is not sent, on the local backend either (#50, R114)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake } = relayed(on, false)
+  await toOutbox($)
+  expect(w.run?.outbox).toContain('resumed on the same head')
+  const prompts = w.prompts.length
+  // The first tick has read the run with its outbox, and checks who owns the record before it sends anything.
+  const stop = stopAt($, w, () => true)
+  await w.clock.advance(3000)
+  w.beforeRead = undefined
+  expect(stop.isStopped()).toBe(true)
+  expect(w.prompts.slice(prompts).filter(one => one.includes('resumed on the same head'))).toEqual([])
+  expectOnlyTheStop(w, prompts)
+  expect(fake.calls).toEqual([])
+})
+
+test('a stop inside the outbox prompt\'s own boundary: the run is read again after it, and the prompt is not sent (#50, R114)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w } = relayed(on, false)
+  await toOutbox($)
+  const prompts = w.prompts.length
+  // The tick empties the outbox just before it sends the prompt: the next owner read is the boundary's, after the send read the run.
+  const stop = stopAt($, w, () => w.run?.status === 'running' && w.run.outbox === undefined)
+  await w.clock.advance(3000)
+  w.beforeRead = undefined
+  expect(stop.isStopped()).toBe(true)
+  expect(w.prompts.slice(prompts).filter(one => one.includes('resumed on the same head'))).toEqual([])
+  expectOnlyTheStop(w, prompts)
+})
+
+test('a stop inside the fix prompt\'s boundary: the run is read again after it, and the prompt is not sent (#50, R114)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w } = relayed(on, false)
+  await $.tool.call(createPr)
+  const prompts = w.prompts.length
+  // The review's result opens the fix step; the stop lands in the boundary before its prompt.
+  const stop = stopAt($, w, () => w.run?.status === 'running' && w.run.phase === 'fix')
+  await done($, turn(review('r1-review', 'FAIL', [P1])))
+  w.beforeRead = undefined
+  expect(stop.isStopped()).toBe(true)
+  expect(w.prompts).toHaveLength(prompts)
+  // The stop's own note waits for the result's turn to end, and is all the agent hears.
+  await w.clock.advance(2000)
+  expect(w.prompts.slice(prompts).filter(one => one.includes('R1-1'))).toEqual([])
+  expectOnlyTheStop(w, prompts)
 })
 
 test('a headless second session never takes a live lease; an interactive one by the same principal does', { timeoutMs: 15_000 }, async ($, on) => {
@@ -398,6 +614,24 @@ test('a commit refused with 423 empties the kept lease: the next ownership check
   expect(await isOwnedElsewhere(one, '/repo', 'feat/x')).toBe(true)
   expect(fake.calls.slice(calls).filter(call => ['take', 'claim'].includes(String((call.body as { op?: string }).op)))).toEqual([])
   expect(fake.objects.get(OBJECT)?.lease?.holder).toBe('session-2')
+})
+
+test('a fileAdopt refused with 423 empties the kept lease: the next ownership check reads the relay (#50, R114)', async (_$, on) => {
+  const { w, fake } = relayed(on)
+  const one = engineOf(w, fake, w.store, 'session-1')
+  await saveRecord(one, seed())
+  expect('mine' in (await claimLease(one, '/repo', 'feat/x', false))).toBe(true)
+  // Session 2 takes the live lease after session 1's boundary beat; session 1's adoption of a stale filing claim meets it.
+  const two = engineOf(w, fake, new Map<string, unknown>([[KEY, structuredClone(w.store.get(KEY))]]), 'session-2')
+  expect('mine' in (await claimLease(two, '/repo', 'feat/x', true))).toBe(true)
+  const adopt = await ledgerCall(one, '/repo', 'feat/x', { op: 'fileAdopt', key: 'L:R1-1:1', result: { repo: SLUG, number: 21 }, secret: secretOf(w) })
+  expect(adopt).toMatchObject({ status: 423 })
+  // Only the lease's holder adopts: the 423 says the lease is no longer session 1's, and nothing answers "mine" from its cache.
+  const calls = fake.calls.length
+  expect(await readLease(one, '/repo', 'feat/x')).toMatchObject({ held: { holder: 'session-2' } })
+  expect(fake.calls.slice(calls).map(call => (call.body as { op?: string }).op)).toEqual(['read'])
+  setSession(true)
+  expect(await isOwnedElsewhere(one, '/repo', 'feat/x')).toBe(true)
 })
 
 test('after a pre-PR pass ends, the relay holds no lease, and a headless start in the same checkout is not refused', { timeoutMs: 15_000 }, async ($, on) => {
