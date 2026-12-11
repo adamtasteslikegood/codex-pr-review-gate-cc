@@ -109,8 +109,11 @@ export type World = {
     isBroken: boolean
     /** When set, every `gh api` call but `api user` prints this with exit 0, as a proxy's error page would. */
     garbage?: string
-    /** Checks the base requires; undefined requires every check in `checks` (as before R86). */
-    required?: string[]
+    /**
+     * Checks the base requires; undefined requires every check in `checks` (as before R86). An entry may be a ruleset's own, naming
+     * the app that must report it (R110); a check in `checks` names its app as `app: { id }` and when it started as `started_at`.
+     */
+    required?: (string | { context: string; integration_id?: number | null })[]
     /** How the rules endpoint answers: 'ok' (default), 'garbage', 'throw', or an HTTP status. */
     rulesAnswer?: 'ok' | 'paged' | 'garbage' | 'throw' | number
     /** How classic protection answers: 'none' (404, the default), 'ok' (requires 'legacy'), 'garbage', 'throw', or an HTTP status. */
@@ -166,8 +169,19 @@ export type World = {
     requested?: string[]
     /** Every `-X POST .../requested_reviewers` call the gate made, in order. */
     requests: string[]
-    /** Commit statuses on the head (`{ context, state }`), as `GET .../commits/<sha>/status` lists them; undefined lists none. */
+    /**
+     * Commit statuses on the head (`{ context, state }`), as `GET .../commits/<sha>/status` lists them; undefined lists none. The PR's
+     * rollup lists them too, each with its `creator` (`{ __typename: 'Bot' | 'User', login }`) when the test gives one (R110).
+     */
     statuses?: object[]
+    /** The GitHub Apps `gh api apps/<slug>` knows, by slug (R110): the id each answers with. An unknown slug is a 404. */
+    apps?: Record<string, number>
+    /** The rows `gh pr checks` shows where it shows fewer than `checks`: it has one row for a name two apps ran (R110). */
+    checksShown?: object[]
+    /** The PR's rollup (`gh api graphql`, R110) fails, as a 502 would; 'malformed' answers a page that names the head but lists no rows. */
+    isRollupBroken?: boolean | 'malformed'
+    /** The commit the PR's rollup answers for, when a push landed after the PR was read; undefined is `prHead`. */
+    rollupHead?: string
     /** `GET .../commits/<sha>/status` fails, as a 502 would. */
     isStatusBroken?: boolean
     /** `GET .../requested_reviewers` fails, as a 502 would. */
@@ -441,7 +455,8 @@ export function world(on: On): World {
         const names = w.gh.required ?? (w.gh.checks as { name?: string }[]).map(one => String(one.name))
         // 'paged': a full first page of other rules, the required-checks rule on the second.
         if (how === 'paged' && !args.includes('&page=')) return out(JSON.stringify(Array.from({ length: 100 }, () => ({ type: 'deletion' }))))
-        return out(JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: names.map(context => ({ context })) } }]))
+        const listed = names.map(one => (typeof one === 'string' ? { context: one } : one))
+        return out(JSON.stringify([{ type: 'required_status_checks', parameters: { required_status_checks: listed } }]))
       }
       if (/^api repos\/\S+\/branches\/\S+\/protection/.test(args)) {
         const how = w.gh.classicAnswer ?? 'none'
@@ -488,7 +503,7 @@ export function world(on: On): World {
                 : one.conclusion === 'cancelled'
                   ? 'cancel'
                   : 'fail'
-        const rows = (w.gh.checks as Record<string, unknown>[]).map(one => ({
+        const rows = ((w.gh.checksShown ?? w.gh.checks) as Record<string, unknown>[]).map(one => ({
           name: one.name,
           state: String(one.conclusion ?? one.status).toUpperCase(),
           bucket: bucket(one),
@@ -523,6 +538,35 @@ export function world(on: On): World {
         return out(JSON.stringify({ state: 'pending', statuses: w.gh.statuses ?? [] }))
       }
       if (/commits\/[0-9a-f]+\/check-runs/.test(args)) return out(JSON.stringify({ check_runs: w.gh.checks }))
+      // The PR's own rollup (R110): the same check runs and statuses, in GraphQL's upper case, each with its source.
+      if (args.startsWith('api graphql') && args.includes('statusCheckRollup')) {
+        if (w.gh.isRollupBroken === true) return failed('gh: Server Error (HTTP 502)')
+        const upper = (value: unknown): string | null => (typeof value === 'string' ? value.toUpperCase() : null)
+        const nodes = [
+          ...(w.gh.checks as Record<string, unknown>[]).map(one => ({
+            __typename: 'CheckRun',
+            name: one.name,
+            status: upper(one.status),
+            conclusion: upper(one.conclusion),
+            startedAt: one.started_at ?? null,
+            checkSuite: { app: one.app === undefined ? null : { databaseId: (one.app as { id?: unknown }).id }, workflowRun: null },
+          })),
+          ...((w.gh.statuses ?? []) as Record<string, unknown>[]).map(one => ({
+            __typename: 'StatusContext',
+            context: one.context,
+            state: upper(one.state),
+            creator: one.creator ?? null,
+          })),
+        ]
+        const contexts = { nodes: w.gh.isRollupBroken === 'malformed' ? {} : nodes, pageInfo: { hasNextPage: false, endCursor: null } }
+        const commit = { oid: w.gh.rollupHead ?? w.gh.prHead, statusCheckRollup: { contexts } }
+        return out(JSON.stringify({ data: { repository: { pullRequest: { commits: { nodes: [{ commit }] } } } } }))
+      }
+      const app = args.match(/^api apps\/(\S+) --jq \.id$/)
+      if (app !== null) {
+        const id = w.gh.apps?.[decodeURIComponent(app[1] ?? '')]
+        return id === undefined ? failed('gh: Not Found (HTTP 404)') : out(`${id}\n`)
+      }
       if (/requested_reviewers/.test(args)) {
         if (args.includes('-X POST')) {
           w.gh.requests.push(args)
