@@ -4123,6 +4123,230 @@ test('R110: collection waits for the bound app\'s run, not for another app\'s ch
   expect((await runOf(w)).phase).not.toBe('collect')
 })
 
+/** A ruleset `workflows` rule's parameters, in GitHub's documented shape (R111): one workflow file an organization requires. */
+const POLICY = '.github/workflows/policy.yml'
+const workflowsRule = { do_not_enforce_on_create: false, workflows: [{ path: POLICY, ref: 'refs/heads/main', repository_id: 1296269, sha: 'c'.repeat(40) }] }
+/** The repository that holds the required workflow, as `gh api repositories/1296269` names it. */
+const CENTRAL = 'acme/central'
+/** A job's check run, reported by the run of the workflow file at `path` in `repository`: the PR's own unless given. */
+const job = (name: string, conclusion: string | null, path: string, repository = 'me/repo', sha = 'c'.repeat(40), event = 'pull_request') => ({
+  name,
+  status: conclusion === null ? 'in_progress' : 'completed',
+  conclusion,
+  app: { id: 15368 },
+  workflow: { path, repository, sha, event },
+})
+
+test('R111: the checks of a workflow a ruleset requires are required, and a required workflow with no run on the head holds', async ($, on) => {
+  const w = world(on)
+  // About the guard: GitHub refuses each merge it lets through, so the lifecycle stays for the next one.
+  w.gh.mergeAnswer = 'fail'
+  await toPost($, w)
+  w.gh.hasPr = true
+  w.gh.required = []
+  w.gh.workflowsRule = workflowsRule
+  w.gh.repositories = { 1296269: CENTRAL }
+  await say($, 'waive post reviewed by hand')
+  // The repository's own workflow ran and failed, which the waiver sets aside; the required workflow has no run on this head.
+  w.gh.checks = [job('lint', 'failure', '.github/workflows/ci.yml')]
+  const held = await $.tool.call(merge)
+  expect(isHeld(held)).toBe(true)
+  expect(held.deny ?? '').toContain(`required but not reported: workflow ${POLICY} (${CENTRAL})`)
+  expect(held.deny ?? '').not.toContain('failing: lint')
+  // Its checks are required: running or failing they hold the merge, and the waiver does not set them aside.
+  w.gh.checks = [job('lint', 'failure', '.github/workflows/ci.yml'), job('policy / scan', null, POLICY, CENTRAL)]
+  expect((await $.tool.call(merge)).deny ?? '').toContain('running: policy / scan')
+  w.gh.checks = [job('lint', 'failure', '.github/workflows/ci.yml'), job('policy / scan', 'failure', POLICY, CENTRAL)]
+  expect((await $.tool.call(merge)).deny ?? '').toContain('failing: policy / scan')
+  w.gh.checks = [job('lint', 'failure', '.github/workflows/ci.yml'), job('policy / scan', 'success', POLICY, CENTRAL)]
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  // A check of the same name from a workflow no rule requires is not the required one, whichever way round they fail.
+  w.gh.checks = [job('scan', 'success', '.github/workflows/ci.yml'), job('scan', 'failure', POLICY, CENTRAL)]
+  expect((await $.tool.call(merge)).deny ?? '').toContain('failing: scan')
+  w.gh.checks = [job('scan', 'failure', '.github/workflows/ci.yml'), job('scan', 'success', POLICY, CENTRAL)]
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  // The rollup was asked for each run's workflow file, which it is only when a rule requires a workflow.
+  expect(w.gh.calls.some(one => one.startsWith('api graphql') && one.includes('file { path repositoryName repositoryFileUrl }'))).toBe(true)
+})
+
+test('R111 (PR #70 review): the PR\'s own workflow at the required workflow\'s path does not stand in for it', async ($, on) => {
+  const w = world(on)
+  w.gh.mergeAnswer = 'fail'
+  await toPost($, w)
+  w.gh.hasPr = true
+  w.gh.required = []
+  w.gh.workflowsRule = workflowsRule
+  w.gh.repositories = { 1296269: CENTRAL }
+  await say($, 'waive post reviewed by hand')
+  // me/repo has a policy.yml of its own, and it passed; the organization's run has not reported.
+  w.gh.checks = [job('scan', 'success', POLICY)]
+  const held = await $.tool.call(merge)
+  expect(isHeld(held)).toBe(true)
+  expect(held.deny ?? '').toContain(`required but not reported: workflow ${POLICY} (${CENTRAL})`)
+  // The organization's run decides; the repository's own check of the same name is not required, so the waiver sets its failure aside.
+  w.gh.checks = [job('scan', 'success', POLICY), job('scan', 'failure', POLICY, CENTRAL)]
+  expect((await $.tool.call(merge)).deny ?? '').toContain('failing: scan')
+  w.gh.checks = [job('scan', 'failure', POLICY), job('scan', 'success', POLICY, 'Acme/Central')]
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+})
+
+test('R111: a passing run from another workflow revision or event does not satisfy a pinned workflow', async ($, on) => {
+  const w = world(on)
+  w.gh.mergeAnswer = 'fail'
+  await toPost($, w)
+  w.gh.required = []
+  w.gh.workflowsRule = workflowsRule
+  w.gh.repositories = { 1296269: CENTRAL }
+  await say($, 'waive post reviewed by hand')
+  const missing = `required but not reported: workflow ${POLICY} (${CENTRAL})`
+  w.gh.checks = [job('scan', 'success', POLICY, CENTRAL, 'd'.repeat(40)), job('scan', 'success', POLICY, CENTRAL, 'c'.repeat(40), 'push')]
+  expect((await $.tool.call(merge)).deny ?? '').toContain(missing)
+  w.gh.checks.push(job('scan', 'success', POLICY, CENTRAL))
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+})
+
+test('R111: a renamed source repository keeps the same workflow rule ID', async ($, on) => {
+  const w = world(on)
+  w.gh.mergeAnswer = 'fail'
+  await toPost($, w)
+  w.gh.required = []
+  w.gh.workflowsRule = workflowsRule
+  w.gh.repositories = { 1296269: CENTRAL }
+  w.gh.checks = [job('scan', 'success', POLICY, CENTRAL)]
+  await say($, 'waive post reviewed by hand')
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  w.gh.repositories[1296269] = 'other-org/renamed'
+  w.gh.checks = [job('scan', 'success', POLICY, 'other-org/renamed')]
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+})
+
+test('R111: a required workflow ref without a pin is resolved on each standing', async ($, on) => {
+  const w = world(on)
+  w.gh.mergeAnswer = 'fail'
+  await toPost($, w)
+  w.gh.required = []
+  w.gh.workflowsRule = { workflows: [{ path: POLICY, repository_id: 1296269, ref: 'refs/heads/main' }] }
+  w.gh.repositories = { 1296269: CENTRAL }
+  const ref = `${CENTRAL}/refs/heads/main`
+  w.gh.workflowRefs = { [ref]: 'c'.repeat(40) }
+  w.gh.checks = [job('scan', 'success', POLICY, CENTRAL)]
+  await say($, 'waive post reviewed by hand')
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  w.gh.workflowRefs[ref] = 'd'.repeat(40)
+  expect((await $.tool.call(merge)).deny ?? '').toContain(`required but not reported: workflow ${POLICY} (${CENTRAL})`)
+})
+
+test('R111: a required workflow whose repository GitHub will not name makes every reported check required and holds as unverified', async ($, on) => {
+  const w = world(on)
+  w.gh.mergeAnswer = 'fail'
+  await toPost($, w)
+  w.gh.hasPr = true
+  // The base also binds `check` to app 15368: what it requires by name or by app is still judged (PR #70 review).
+  w.gh.required = [{ context: 'check', integration_id: 15368 }]
+  w.gh.workflowsRule = workflowsRule
+  const check = (app: number, conclusion = 'success') => ({ name: 'check', status: 'completed', conclusion, app: { id: app } })
+  // `gh api repositories/1296269` is a 404: a private repository this login cannot see.
+  await say($, 'waive post reviewed by hand')
+  w.gh.checks = [check(15368), job('lint', 'failure', '.github/workflows/ci.yml')]
+  const held = await $.tool.call(merge)
+  expect(isHeld(held)).toBe(true)
+  expect(held.deny ?? '').toContain('failing: lint')
+  // The bound app's run is still owed, whatever another app reports under its name.
+  w.gh.checks = [check(99), job('lint', 'success', '.github/workflows/ci.yml')]
+  expect((await $.tool.call(merge)).deny ?? '').toContain('required but not reported: check')
+  w.gh.checks = [check(15368), job('lint', 'success', '.github/workflows/ci.yml')]
+  expect((await $.tool.call(merge)).deny ?? '').toContain('could not verify required workflow source via gh api repositories/1296269')
+  // Any other failure to name it is not an answer: the merge is held in gh's own words until it reads.
+  w.gh.repositories = { 1296269: 502 }
+  expect((await $.tool.call(merge)).deny ?? '').toContain('gh api repositories/1296269: gh: HTTP 502')
+  // Once it can be named, the workflow is resolved: its run has not reported.
+  w.gh.repositories = { 1296269: CENTRAL }
+  expect((await $.tool.call(merge)).deny ?? '').toContain(`required but not reported: workflow ${POLICY} (${CENTRAL})`)
+})
+
+test('R111: a workflows rule that cannot be read makes every reported check required, with no hold of its own', async ($, on) => {
+  const w = world(on)
+  w.gh.mergeAnswer = 'fail'
+  await toPost($, w)
+  w.gh.hasPr = true
+  w.gh.required = ['check']
+  // The rule is there, but its list of workflows is not.
+  w.gh.workflowsRule = { do_not_enforce_on_create: false }
+  expect(await requiredChecksOf(w.engine, '/repo', 'me/repo', 'dev')).toEqual({ unknown: 'gh api repos/me/repo/rules/branches/dev returned a workflows rule that does not parse' })
+  await say($, 'waive post reviewed by hand')
+  w.gh.checks = [{ name: 'check', status: 'completed', conclusion: 'success' }, { name: 'lint', status: 'completed', conclusion: 'failure' }]
+  const held = await $.tool.call(merge)
+  expect(isHeld(held)).toBe(true)
+  expect(held.deny ?? '').toContain('failing: lint')
+  // Nothing more holds: with every reported check passing, the merge goes to GitHub, whose ruleset enforces the rest (R86, option B).
+  w.gh.checks = [{ name: 'check', status: 'completed', conclusion: 'success' }, { name: 'lint', status: 'completed', conclusion: 'success' }]
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+})
+
+test('R111: when the head\'s workflow runs cannot be read, the merge is held and nothing is set aside', async ($, on) => {
+  const w = world(on)
+  await toPost($, w)
+  w.gh.hasPr = true
+  w.gh.required = []
+  w.gh.workflowsRule = workflowsRule
+  w.gh.repositories = { 1296269: CENTRAL }
+  w.gh.checks = [job('policy / scan', 'success', POLICY, CENTRAL), job('lint', 'failure', '.github/workflows/ci.yml')]
+  await say($, 'waive post reviewed by hand')
+  w.gh.isRollupBroken = true
+  const held = await $.tool.call(merge)
+  expect(isHeld(held)).toBe(true)
+  expect(held.deny ?? '').toContain('gh api graphql: gh: Server Error (HTTP 502)')
+  expect(held.deny ?? '').toContain('lint')
+  w.gh.isRollupBroken = false
+  expect(isHeld(await $.tool.call(merge))).toBe(false)
+})
+
+test('R111: on a base that requires a workflow, collection waits for every reported check', async ($, on) => {
+  const w = world(on)
+  w.git.roster = roster
+  w.gh.required = []
+  w.gh.workflowsRule = workflowsRule
+  await toPost($, w)
+  w.gh.reviews = covers(w.gh.prHead)
+  w.gh.checks = [job('policy / scan', null, POLICY, CENTRAL)]
+  await w.clock.advance(30_000)
+  expect((await runOf(w)).activity).toBe('waiting on policy / scan')
+  w.gh.checks = [job('policy / scan', 'success', POLICY, CENTRAL)]
+  await w.clock.advance(30_000)
+  expect((await recordOf(w)).phase).toBe('ready')
+})
+
+test('R111 (PR #70 review): on a base that requires a workflow, collection waits for a running row beside a finished one of its name', async ($, on) => {
+  const w = world(on)
+  w.git.roster = roster
+  w.gh.required = []
+  w.gh.workflowsRule = workflowsRule
+  await toPost($, w)
+  w.gh.reviews = covers(w.gh.prHead)
+  w.gh.checks = [job('scan', 'success', '.github/workflows/ci.yml'), job('scan', null, POLICY, CENTRAL)]
+  await w.clock.advance(30_000)
+  expect((await runOf(w)).activity).toBe('waiting on scan')
+  w.gh.checks = [job('scan', 'success', '.github/workflows/ci.yml'), job('scan', 'success', POLICY, CENTRAL)]
+  await w.clock.advance(30_000)
+  expect((await recordOf(w)).phase).toBe('ready')
+})
+
+test('R111 (PR #70 review): on a base that requires a workflow, collection still waits for a check bound to an app', async ($, on) => {
+  const w = world(on)
+  w.git.roster = roster
+  w.gh.required = [{ context: 'check', integration_id: 15368 }]
+  w.gh.workflowsRule = workflowsRule
+  await toPost($, w)
+  w.gh.reviews = covers(w.gh.prHead)
+  // Another app's completed check of the same name is all that reported: the bound app's run is still owed.
+  w.gh.checks = [{ name: 'check', status: 'completed', conclusion: 'success', app: { id: 99 } }]
+  await w.clock.advance(30_000)
+  expect((await runOf(w)).activity).toBe('waiting on check')
+  w.gh.checks = [{ name: 'check', status: 'completed', conclusion: 'success', app: { id: 99 } }, { name: 'check', status: 'completed', conclusion: 'success', app: { id: 15368 } }]
+  await w.clock.advance(30_000)
+  expect((await runOf(w)).activity).not.toBe('waiting on check')
+})
+
 test('R86, gate R2-2 option B: unreadable required checks make every reported check required, with no hold of their own', async ($, on) => {
   const w = world(on)
   // About the guard: GitHub refuses each merge it lets through, so the lifecycle stays for the next one (spec §5.12 archives a merged one).

@@ -418,6 +418,11 @@ export type CollectInput = {
    * an app is finished only by that app's run (R110).
    */
   required?: readonly (string | RequiredCheck)[] | 'unknown'
+  /**
+   * Every reported row must have finished, not one per name (R111): on a base that requires a workflow, this read can't say which
+   * rows are that workflow's, and a running row may share its name with a finished one.
+   */
+  everyRow?: boolean
 }
 
 /**
@@ -455,9 +460,10 @@ export function collectionDone(input: CollectInput): { isDone: boolean; isComple
       ...(hasRoster ? [...roster.reviewers.filter(one => !covered.includes(one)), ...roster.checks.filter(one => !finished.has(one))] : []),
       ...requested.filter(one => !isAnswered(one)),
       ...required.map(one => (typeof one === 'string' ? { context: one } : one)).filter(one => !isFinished(one)).map(one => one.context),
+      ...(input.everyRow === true ? input.checks.filter(one => one.status !== 'completed').map(one => one.name) : []),
     ]),
   ]
-  const hasSignals = hasRoster || requested.length > 0 || required.length > 0
+  const hasSignals = hasRoster || requested.length > 0 || required.length > 0 || (input.everyRow === true && input.checks.length > 0)
   const isQuiet = hasSignals || input.now - input.lastArrivalAt >= input.quietMs
   if (missing.length === 0 && isQuiet) return { isDone: true, isComplete: true, missing, covered }
   if (input.now - input.startedAt >= input.capMs) return { isDone: true, isComplete: missing.length === 0, missing, covered }
@@ -1022,8 +1028,59 @@ export function readRequiredChecks(rules: string, protection: string | undefined
   return out.filter((one, i) => out.findIndex(other => other.context === one.context && other.app === one.app) === i)
 }
 
-/** A check on a PR's head with who reported it (R110): the app behind a check run, or the bot that posted a commit status. */
-export type Source = { name: string; bucket: string; app?: number; bot?: string }
+/** A workflow a ruleset `workflows` rule requires (R111): its file, and the repository that holds it, which need not be the PR's. */
+export type RequiredWorkflow = { path: string; repositoryId: number; ref?: string; sha?: string }
+
+/**
+ * The workflows a base's ruleset `workflows` rules require (R111), from `gh api repos/<slug>/rules/branches/<base>`: each entry of
+ * `parameters.workflows` names its file as `path` and the repository that holds it as `repository_id`. undefined when the payload,
+ * or a workflows rule in it, can't be parsed: every check then counts as required, as for readRequiredChecks.
+ */
+export function readRequiredWorkflows(rules: string): RequiredWorkflow[] | undefined {
+  let listed: unknown
+  try {
+    listed = JSON.parse(rules)
+  } catch {
+    return undefined
+  }
+  if (!Array.isArray(listed)) return undefined
+  const out: RequiredWorkflow[] = []
+  for (const rule of listed) {
+    if (typeof rule !== 'object' || rule === null || typeof (rule as { type?: unknown }).type !== 'string') return undefined
+    const row = rule as Record<string, unknown>
+    if (row.type !== 'workflows') continue
+    // A workflows rule without its list, or with an entry that names no file or no repository, is a malformed payload, not an empty policy.
+    const params = (typeof row.parameters === 'object' && row.parameters !== null ? row.parameters : {}) as { workflows?: unknown }
+    if (!Array.isArray(params.workflows)) return undefined
+    for (const one of params.workflows as unknown[]) {
+      const entry = (typeof one === 'object' && one !== null ? one : {}) as { path?: unknown; repository_id?: unknown; ref?: unknown; sha?: unknown }
+      const path = str(entry.path)
+      const repositoryId = num(entry.repository_id)
+      if (path === undefined || repositoryId === undefined || !Number.isInteger(repositoryId) || repositoryId <= 0) return undefined
+      const ref = str(entry.ref)
+      const sha = str(entry.sha)?.toLowerCase()
+      if (entry.ref != null && ref === undefined) return undefined
+      if (entry.sha != null && (sha === undefined || !/^[a-f0-9]{40}$/.test(sha))) return undefined
+      if (!out.some(other => other.path === path && other.repositoryId === repositoryId && other.ref === ref && other.sha === sha)) {
+        out.push({ path, repositoryId, ...(ref === undefined ? {} : { ref }), ...(sha === undefined ? {} : { sha }) })
+      }
+    }
+  }
+  return out
+}
+
+/** GitHub provides the workflow file's repository-relative path separately from the repository and revision. */
+export const isWorkflowFile = (run: string, required: string): boolean => run.replace(/^\/+/, '') === required.replace(/^\/+/, '')
+
+/**
+ * A check on a PR's head with who reported it (R110): the app behind a check run, or the bot that posted a commit status. `workflow`
+ * is the file of the workflow whose run reported it and `workflowRepo` the repository that stores that file (R111), both read only
+ * with SOURCES_WITH_FILES_QUERY.
+ */
+export type Source = {
+  name: string; bucket: string; app?: number; bot?: string
+  workflow?: string; workflowRepo?: string; workflowSha?: string; workflowEvent?: string
+}
 
 /**
  * The PR's own check rollup, the one `gh pr checks` and the merge box read, with each check's source (R110). `gh pr checks` has no
@@ -1042,6 +1099,9 @@ export const SOURCES_QUERY = `query($owner: String!, $name: String!, $number: In
   } } } } } }
 }`
 
+/** SOURCES_QUERY with each check run's workflow file (R111): asked only on a base whose rules require workflows. */
+export const SOURCES_WITH_FILES_QUERY = SOURCES_QUERY.replace('workflow { name }', 'workflow { name } file { path repositoryName repositoryFileUrl }')
+
 /** `gh pr checks`'s bucket for a rollup state: anything it does not know is still running. */
 const bucketOf = (state: string): string =>
   state === 'SUCCESS'
@@ -1056,7 +1116,7 @@ const bucketOf = (state: string): string =>
 
 /**
  * The checks of a PR's head with their sources (R110), from the pages SOURCES_QUERY answers: `gh pr checks`'s buckets, and its rule
- * for a name that ran more than once (the latest run per workflow and event), kept apart by app. A run GitHub gives no start time,
+ * for a name that ran more than once (the latest run per workflow and event), kept apart by app and by file. A run GitHub gives no start time,
  * a rerun still queued say, can't be placed before or after another, so it is kept beside it (PR #68 review). A head with no
  * checks reads as none. `heads` is the commit each page answered for: more than one means a push landed between pages. Throws on
  * text that is not the rollup, so the caller can say so.
@@ -1089,16 +1149,27 @@ export function readSources(text: string): { heads: string[]; sources: Source[] 
         if (name !== undefined) statuses.push({ name, bucket: bucketOf(str(node.state) ?? ''), ...(bot === undefined ? {} : { bot }) })
         continue
       }
-      const suite = node.checkSuite as { app?: Row | null; workflowRun?: { event?: unknown; workflow?: Row | null } | null } | null | undefined
+      type Run = { event?: unknown; workflow?: Row | null; file?: Row | null }
+      const suite = node.checkSuite as { app?: Row | null; workflowRun?: Run | null } | null | undefined
       const app = num(suite?.app?.databaseId)
       const name = str(node.name)
       if (name === undefined) continue
       const state = node.status === 'COMPLETED' ? (str(node.conclusion) ?? '') : (str(node.status) ?? '')
+      const workflow = str(suite?.workflowRun?.file?.path)
+      const workflowRepo = str(suite?.workflowRun?.file?.repositoryName)
+      const workflowSha = str(suite?.workflowRun?.file?.repositoryFileUrl)?.match(/\/blob\/([a-f0-9]{40})\//i)?.[1]?.toLowerCase()
+      const workflowEvent = workflow === undefined ? undefined : str(suite?.workflowRun?.event)
+      const key = [name, str(suite?.workflowRun?.workflow?.name), str(suite?.workflowRun?.event), app, workflow, workflowRepo, workflowSha]
       runs.push({
         name,
         bucket: bucketOf(state),
         ...(app === undefined ? {} : { app }),
-        key: [name, str(suite?.workflowRun?.workflow?.name) ?? '', str(suite?.workflowRun?.event) ?? '', app ?? ''].join('/'),
+        ...(workflow === undefined ? {} : { workflow }),
+        ...(workflowRepo === undefined ? {} : { workflowRepo }),
+        // Two workflow files may share a name, an event and a job name: the file keeps their runs apart (PR #70 review).
+        ...(workflowSha === undefined ? {} : { workflowSha }),
+        ...(workflowEvent === undefined ? {} : { workflowEvent }),
+        key: JSON.stringify(key),
         at: Date.parse(str(node.startedAt) ?? '') || undefined,
       })
     }
@@ -1108,7 +1179,12 @@ export function readSources(text: string): { heads: string[]; sources: Source[] 
   for (const one of [...runs].sort((a, b) => (b.at ?? 0) - (a.at ?? 0))) {
     if (one.at !== undefined && seen.has(one.key)) continue
     if (one.at !== undefined) seen.add(one.key)
-    out.push({ name: one.name, bucket: one.bucket, ...(one.app === undefined ? {} : { app: one.app }) })
+    const { name, bucket, app, workflow, workflowRepo, workflowSha, workflowEvent } = one
+    const file = { ...(workflow === undefined ? {} : { workflow }), ...(workflowRepo === undefined ? {} : { workflowRepo }) }
+    out.push({
+      name, bucket, ...(app === undefined ? {} : { app }), ...file,
+      ...(workflowSha === undefined ? {} : { workflowSha }), ...(workflowEvent === undefined ? {} : { workflowEvent }),
+    })
   }
   return { heads: [...heads], sources: [...out, ...statuses.filter((one, i) => statuses.findIndex(other => other.name === one.name) === i)] }
 }
