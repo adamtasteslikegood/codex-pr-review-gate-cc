@@ -8,6 +8,9 @@ import type { HttpInit, HttpResponse, On } from 'claude-code'
 
 import { PRINCIPALS } from './contract'
 
+/** A request's body as text. The plugin sends the relay JSON text only, so a `{ base64 }` body (a newer host's `HttpInit`) reads as none. */
+export const bodyText = (init: HttpInit | undefined): string | undefined => (typeof init?.body === 'string' ? init.body : undefined)
+
 type Principal = { id: string; isService: boolean }
 type Preset = 'read' | 'operate'
 type Lease = { holder: string; principal: string; token: number; until: number; verifier: string }
@@ -235,7 +238,7 @@ export function fakeRelay(on: On, opts: FakeRelayOptions = {}): FakeRelay {
     const preset = grants.get(name)?.get(who.id)
     let body: { op?: unknown; [key: string]: unknown } | undefined
     try {
-      const read = JSON.parse(init?.body ?? '') as unknown
+      const read = JSON.parse(bodyText(init) ?? '') as unknown
       body = typeof read === 'object' && read !== null && !Array.isArray(read) ? (read as { op?: unknown }) : undefined
     } catch {
       body = undefined

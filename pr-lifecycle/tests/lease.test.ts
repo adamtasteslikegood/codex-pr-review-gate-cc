@@ -7,7 +7,7 @@ import { isKeptBy, isOwnedElsewhere, isStoodDownBy, setSession } from '../hooks/
 import { beatLease, claimLease, forgetLeases, forgetOptIns, ledgerCall, readLease, recordKey, saveRecord, StaleRecord, updateRecord } from '../hooks/store'
 import type { LifecycleRecord } from '../types'
 import { PRINCIPALS } from './contract'
-import { fakeRelay, HEADERS_OF } from './relay-fake'
+import { bodyText, fakeRelay, HEADERS_OF } from './relay-fake'
 import type { FakeRelay } from './relay-fake'
 import { createPr, done, P1, review, TRAILER, turn, world } from './world'
 import type { World } from './world'
@@ -70,7 +70,7 @@ function relayed(on: Parameters<typeof world>[0], isShared = true): Relayed {
   reals.set(fake, real)
   fake.fetch = async (url, init) => {
     const answer = await real(url, init)
-    const body = JSON.parse(init?.body ?? '{}') as { op?: string; secret?: string; text?: string }
+    const body = JSON.parse(bodyText(init) ?? '{}') as { op?: string; secret?: string; text?: string }
     const one: Seen = {
       op: body.op ?? '',
       at: url.includes('/branch/') ? '@' : '#',

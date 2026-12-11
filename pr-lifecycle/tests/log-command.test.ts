@@ -6,7 +6,7 @@ import { logSummary, newRecord } from '../hooks/lifecycle'
 import { forgetLeases, forgetOptIns, liveRecords, logEvent, recordKey, saveRecord, updateRecord } from '../hooks/store'
 import type { Finding, LifecycleRecord } from '../types'
 import { PRINCIPALS } from './contract'
-import { fakeRelay, HEADERS_OF } from './relay-fake'
+import { bodyText, fakeRelay, HEADERS_OF } from './relay-fake'
 import type { FakeRelay } from './relay-fake'
 import { world } from './world'
 import type { World } from './world'
@@ -238,7 +238,7 @@ test('the stuck probe is read-only and stops at a relay that stops answering', a
   const real = fake.fetch
   let probes = 0
   fake.fetch = async (url, init) => {
-    const body = JSON.parse(init?.body ?? '{}') as { op?: string }
+    const body = JSON.parse(bodyText(init) ?? '{}') as { op?: string }
     if (body.op === 'filing') {
       probes += 1
       throw new Error('connection reset')
