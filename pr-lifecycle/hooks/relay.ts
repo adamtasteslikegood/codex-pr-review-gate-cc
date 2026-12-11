@@ -132,9 +132,10 @@ export async function relayCall($: Engine, relay: Relay, path: string, body: Rec
     settle = resolve
   })
   const timer = $.clock.after(RELAY_TIMEOUT_MS, () => settle({ down: 'timeout' }))
-  // Asks the host not to follow a redirect (final review M4), so a 3xx is refused here. `HttpInit` doesn't name `redirect`, so it rides
-  // a variable, and the host may follow redirects whatever it says: the `text/html` rule is the backstop, refusing the login page.
-  const init = { method: 'POST', headers: { ...relay.headers, 'content-type': 'application/json' }, body: JSON.stringify(body), redirect: 'manual' }
+  // Asks the host not to follow a redirect (final review M4), so a 3xx is refused here. An older host's `HttpInit` doesn't name `redirect`,
+  // so it rides a variable, as the literal a newer one takes. A host may follow redirects whatever it says: the `text/html` rule is the
+  // backstop, refusing the login page.
+  const init = { method: 'POST', headers: { ...relay.headers, 'content-type': 'application/json' }, body: JSON.stringify(body), redirect: 'manual' as const }
   const sent = $.http
     .fetch(`${relay.url}${path}`, init)
     .then(answerOf, (error: unknown) => ({ down: `network: ${error instanceof Error ? error.message : String(error)}` }))
