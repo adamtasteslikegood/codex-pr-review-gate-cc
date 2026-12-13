@@ -39,7 +39,7 @@ On restart recover unfinished entries, including those outside the current PR sn
 discard them on reset, archive or fallback conflict; never apply them to a replacement lifecycle.
 Journal placement across worktrees is open. If a worktree cannot establish the original
 entry or its owner, show it as pending, not a fresh submission. Offline capture grants no
-ownership. Send `observe` for each finding when connected, subject to redaction below.
+ownership. Send only the reference-only `observe` below, even when connected at intake.
 For the same delivery, reuse the marker and original bytes, not the latest triage. Another
 principal reads `byMarker` instead. Hold on a collision or missing identity; never overwrite.
 A new report or material edit gets a new observation even when proved a repeat.
@@ -50,12 +50,19 @@ plus either a verified `same` reference or an attributed `attach`. A branch key,
 nearby line or broad ticket is at most `related`. Keep an independent disposition until proved
 otherwise.
 
-**Security is tracked, not published.** Apply R107 before journalling the outbound payload:
-keep the marker and a reference-only observation (finding ID, severity, security flag, opaque
-local reference, fixed placeholder for the required title). No original title, text, location
-or evidence leaves the private path. If the contract cannot carry that redacted form, retain it
-as pending, never send the full payload or omit the finding. Recheck classification before
-replay. R95 still forbids a GitHub issue; private tracking never replaces the human waiver.
+**Security is tracked, not published.** `severityHint` is provisional: `applyAnswer` or
+`withLinkedPeak` can later flag security. Separate private capture from the outbound journal.
+For **every** observation, allow only the marker, kind, fixed placeholder title, finding ID,
+severity, known security flag and opaque local reference. Never send the original title, text,
+location or evidence in `observe`, even for an apparent non-security finding. If this form
+cannot be represented, hold it pending. Compare evidence privately, not by placeholder title.
+
+Recheck classification before replay, adding references or filing. On escalation keep the
+current R107 reference-only status in the lifecycle; don't rewrite an immutable observation.
+Stop public writes and quarantine any unsafe queued payload. If sensitive content was already
+sent, hold and request private administrator remediation (section 7.4 `deleteObservation`
+for leaked observations); never replay the leak. R95 forbids filing security issues on GitHub.
+Private tracking never replaces the human waiver.
 
 ## 2. Reconcile before reporting ready
 
@@ -177,6 +184,7 @@ zero checks of new answers.
   Restore reads. Find issue 21 by A's original marks under K and record the old attempt's
   outcome. No link to L, no stale write to K, no transferred receipt or claim. Reassess L
   separately; it remains pending, with no POST on replay.
-- Interrupt each input path just after journalling while offline. Replay after restart:
-  one marker and finding per item, no lost evidence. A security input retains its severity
-  and redacted reference, with no sensitive payload exported and zero issue POSTs.
+- Interrupt each input path after offline capture. Restart: one marker and finding per item.
+  Also capture online with no security hint, then flag security in triage or via a link.
+  Inspect **every** outbound observation, including the first: reference-only throughout,
+  no sensitive payload, no issue POST, security hold retained.
