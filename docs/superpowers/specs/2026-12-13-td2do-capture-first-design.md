@@ -19,9 +19,12 @@ In [round.ts](../../../pr-lifecycle/hooks/round.ts), capture findings from both 
   `processed` or `untriagedFeedback` can hide a new report. Keep the source ID, content revision,
   thread, URL, original commit and reviewed head. `beginTriage` must account for each distinct
   defect in a comment before linking or marking the comment answered.
-- **Review and challenge:** in `afterReview`, capture each finding returned by `readReview`
-  before an early error/retry or clearing `pending`. Keep the invocation, role and result
-  position. A partial result is evidence, not proof the head was reviewed.
+- **Review and challenge:** in `onAnswer`, after matching the live invocation and checking
+  ownership, journal `readReview` findings for **each** accepted role answer before waiting
+  for its sibling. Serialize acceptance with timeout: `retryLower` can clear `pending`
+  without calling `afterReview`. Keep invocation, role and result position. `afterReview`
+  reuses those IDs and decides coverage only for the complete set. Partial evidence survives
+  a timeout but earns no completed-review credit.
 
 Persist the lifecycle ID, allocated finding ID and initial `pr-gate:<lifecycleId>:<findingId>:1`
 marker together in a durable local journal before acknowledging the input or sending anything
@@ -86,10 +89,16 @@ path before archive. `processed` means answered, not covered.
 4. **Confirm.** Use marker-bound `link` with `rel: same` and the current `expect` for a missing
    primary. Read back the binding, primary and `severity:<peak>` label. Record the receipt against
    the individual finding. `fileDone`/`fileAdopt` are immutable filing history, not the current
-   binding. A split from a linked-only finding uses its first filing attempt. Advance only
-   for R101 replacement of a closed, unfixed issue, never to bypass a conflict; keep the marker.
+   binding. A split from a linked-only finding uses its first filing attempt, same marker.
    A `409 stale` writes nothing: discard the old decision, read again and hold for reconciliation.
    Never just substitute a fresher revision into an old write.
+
+**Closed primary:** keep R92's reopen and read-back checks. Advancing the R101 filing
+attempt does not retire a primary. If it cannot be reopened or is missing, **stop before
+any replacement POST**, including `ledgerOf` retries and `checkIssuesAfterMerge`. Retain
+the original binding and hold the handoff or archive until the contract supports guarded
+replacement preserving its history. Section 7.5 rejects a second primary; neither closing
+the issue nor an unguarded `retract` authorizes a replacement.
 
 Before an effect, recheck generation, head, driver `boundary` and binding. Stand down on
 refused access or lost ownership. Before `advance` reports ready and when `judgeMerge` consumes
@@ -156,6 +165,13 @@ zero checks of new answers.
 
 **Independent fault cases:**
 
+- High tier: accept one `review` finding, leave `challenge` silent and advance the mock
+  clock through the watchdog timeout. Restart after `retryLower` clears `pending`. The
+  first finding survives exactly once, with no head coverage or completed round from
+  that attempt.
+- Close issue 21 unfixed after step 1. Let reopen fail and the read-back confirm closure
+  while K still names 21. Resume twice: zero replacement POSTs, unchanged primary and
+  history, visible hold, no archive.
 - Repeat step 1 but split A from K to L after GitHub accepts the POST and before restart.
   While the result is unreadable, resume twice: one POST total and no further filing.
   Restore reads. Find issue 21 by A's original marks under K and record the old attempt's
