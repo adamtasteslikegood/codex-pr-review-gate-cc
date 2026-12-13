@@ -36,8 +36,8 @@ On restart recover unfinished entries, including those outside the current PR sn
 discard them on reset, archive or fallback conflict; never apply them to a replacement lifecycle.
 Journal placement across worktrees is open. If a worktree cannot establish the original
 entry or its owner, show it as pending, not a fresh submission. Offline capture grants no
-ownership. Send `observe` for publishable findings when connected. For the same delivery,
-reuse the marker and original bytes, not a reconstruction from the latest triage. Another
+ownership. Send `observe` for each finding when connected, subject to redaction below.
+For the same delivery, reuse the marker and original bytes, not the latest triage. Another
 principal reads `byMarker` instead. Hold on a collision or missing identity; never overwrite.
 A new report or material edit gets a new observation even when proved a repeat.
 
@@ -45,8 +45,14 @@ Keep [R90](2026-10-16-pr-lifecycle-rulings.md)'s link verification and escalatio
 treat `isSame` as a candidate only. Sharing coverage requires evidence of the same failure
 plus either a verified `same` reference or an attributed `attach`. A branch key, title,
 nearby line or broad ticket is at most `related`. Keep an independent disposition until proved
-otherwise. Apply R95/R107 before export: private evidence stays local or in the existing private
-path. Never publish security findings or treat a ticket as a waiver.
+otherwise.
+
+**Security is tracked, not published.** Apply R107 before journalling the outbound payload:
+keep the marker and a reference-only observation (finding ID, severity, security flag, opaque
+local reference, fixed placeholder for the required title). No original title, text, location
+or evidence leaves the private path. If the contract cannot carry that redacted form, retain it
+as pending, never send the full payload or omit the finding. Recheck classification before
+replay. R95 still forbids a GitHub issue; private tracking never replaces the human waiver.
 
 ## 2. Reconcile before reporting ready
 
@@ -54,7 +60,16 @@ path. Never publish security findings or treat a ticket as a waiver.
 rows. Include named and prelinked issues, recovery through `settleOwed`, and the `closeOnce`
 path before archive. `processed` means answered, not covered.
 
-1. **Resolve.** Save `observationId`; check `byMarker` and `byRef`. Only td2do mints repo
+1. **Recover uncertain attempts first.** Extend `markSent` to persist, before POST, the
+   attempt ID, destination repo, submission marker, binding key and revision (or unbound),
+   and the exact marks in the outgoing body. Keep the R96 mark alongside `td2do-sub` and,
+   when bound, `td2do-key`. On restart search the original repo by the **sent** marks, not
+   title or the key returned by today's `byMarker`. No unique verified result means hold
+   without another POST. Record the outcome against that attempt, then reread the binding.
+   A changed binding requires reconciliation: never carry over a receipt or replay an old
+   edit, `addRef` or `link`. For an unchanged, unbound outage filing, verify the submission
+   mark, replay `observe`, `addRef` the proven issue and resolve before adding the key mark.
+2. **Resolve.** Save `observationId`; check `byMarker` and `byRef`. Only td2do mints repo
    keys. Journal the original `expect: { key, rev }` for `mint`, `attach` and marker-bound
    `link` (`key: null` if pending). This is the observation's binding revision, not the PR
    revision or a lease token. Retry unchanged: an already applied mint or attach returns the
@@ -62,17 +77,13 @@ path before archive. `processed` means answered, not covered.
    handling for `addRef` is open: never infer exclusive identity from its success. Keep
    conflicting or uncertain references pending without editing or filing issues. Carry
    Jira and Linear references without adding a synchronizer.
-2. **Reuse or file.** Preserve R92's review, fix attempt and Codex check of each deferral.
+3. **Reuse or file.** Preserve R92's review, fix attempt and Codex check of each deferral.
    Before editing labels, verify a named or existing primary is an open GitHub Issue in scope
    that covers this defect, not a PR. For proven reuse, attach to its key or supply its `same`
    reference. For work without a key, request lookup-first `mint`. Read `get` and verify
    any existing binding via `byRef`; a named issue needs no new POST. Only the designated
    filer proceeds through `fileClaim` and `markSent` before POST.
-   Keep the R96 mark alongside `td2do-sub` and `td2do-key`. Recover a lost reply by both
-   td2do marks, never title. For an outage filing with only a submission mark, verify it,
-   replay `observe`, `addRef` the proven issue and resolve before adding the key mark. No
-   match or ambiguous reads after an uncertain POST mean hold, not another POST.
-3. **Confirm.** Use marker-bound `link` with `rel: same` and the current `expect` for a missing
+4. **Confirm.** Use marker-bound `link` with `rel: same` and the current `expect` for a missing
    primary. Read back the binding, primary and `severity:<peak>` label. Record the receipt against
    the individual finding. `fileDone`/`fileAdopt` are immutable filing history, not the current
    binding. A split from a linked-only finding uses its first filing attempt. Advance only
@@ -89,13 +100,14 @@ Observation replay never files. A separate continuation reads the corrected bind
 the marker. No claim moves with it: only the existing relay grants and fenced `WorkBoard`
 claim on the resolved key authorize WIP.
 
-**Filing limit (open question Q14).** Two filers can both see no primary, search, then POST
-before either `link`. One primary does not imply one POST. Neither a per-lifecycle claim nor
-`expect` fences GitHub. Without a single designated writer across producers and a known
-outcome for any prior attempt, **do not POST**. A sweep may report debt, not race the
-corrector. If a correction lands during a POST, retain its result, reject the stale link and
-report the extra issue; never close it automatically. The same applies to a second-primary
-conflict. These rules limit retries; they cannot guarantee exactly-once GitHub writes.
+**Filing dependency (Q14, unresolved).** Two filers can both see no primary and POST before
+either `link`. Neither `fileClaim` nor `expect` fences GitHub. The gate cannot designate itself:
+**hold automatic creation** until the shared contract establishes who selects and durably
+records one writer per repo/key across producers, how a stale writer is fenced, and how a
+successor recovers the previous attempt before acting. The fixture supplies that prerequisite;
+`operate`, WIP ownership or a missing issue alone never suffices. A sweep may report debt,
+not race the corrector. Report any extra issue from a concurrent correction or second-primary
+conflict without closing it. One primary link does not guarantee one POST.
 
 ### Stop conditions
 
@@ -142,6 +154,13 @@ zero checks of new answers.
    each, zero claim transfers.** A missing required check still blocks merge. With no agreed
    filer, step 4 must instead stop at one POST and visible debt.
 
-As a capture check, interrupt each input path just after journalling, with the ledger offline.
-Replay the same delivery after restart: one marker and one finding per item, no lost evidence,
-no new external action until reconciliation is possible.
+**Independent fault cases:**
+
+- Repeat step 1 but split A from K to L after GitHub accepts the POST and before restart.
+  While the result is unreadable, resume twice: one POST total and no further filing.
+  Restore reads. Find issue 21 by A's original marks under K and record the old attempt's
+  outcome. No link to L, no stale write to K, no transferred receipt or claim. Reassess L
+  separately; it remains pending, with no POST on replay.
+- Interrupt each input path just after journalling while offline. Replay after restart:
+  one marker and finding per item, no lost evidence. A security input retains its severity
+  and redacted reference, with no sensitive payload exported and zero issue POSTs.
