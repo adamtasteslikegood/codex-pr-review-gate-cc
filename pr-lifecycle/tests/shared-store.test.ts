@@ -7,7 +7,7 @@ import { RELAY_TIMEOUT_MS } from '../hooks/relay'
 import { forgetOptIns, HELD_PLACEHOLDER, loadRecord, OPT_IN_TTL_MS, recordKey, redact, RelayRefused, restore, saveRecord, StaleRecord, transact, updateRecord, upsertRecord } from '../hooks/store'
 import type { Finding, LifecycleRecord, LogEntry } from '../types'
 import { PRINCIPALS } from './contract'
-import { fakeRelay, HEADERS_OF } from './relay-fake'
+import { bodyText, fakeRelay, HEADERS_OF } from './relay-fake'
 import type { FakeRelay } from './relay-fake'
 import { createPr, done, P1, review, runOf, turn, world } from './world'
 import type { World } from './world'
@@ -45,7 +45,7 @@ function engineOf(w: World, fetch: Fetch, env: Record<string, string> = { PR_GAT
     },
     http: {
       fetch: (url: string, init?: HttpInit) => {
-        onSend?.(JSON.parse(init?.body ?? '{}') as Record<string, unknown>)
+        onSend?.(JSON.parse(bodyText(init) ?? '{}') as Record<string, unknown>)
         return fetch(url, init)
       },
     },

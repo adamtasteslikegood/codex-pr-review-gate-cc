@@ -214,7 +214,7 @@ a shared Durable Object store, is evaluated with wave 3 item 2.
   (`docs/superpowers/plans/2026-10-21-wave2b-flaky-tests.md`).
 - **A clean live run** of the released version on a cookbook PR.
 
-The P2 issues #21-#24 stay in the issue queue, highest severity first. #27
+The P2 issues #21-#24 were settled in 1.6.2 (below). #27
 goes with wave 3 item 2. Lanes (2c) move to wave 3.
 
 **Follow-up (1.6.0): the shared store, #29 Part B (built; a development deploy up since 2026-11-13; R100-R108).** The relay (`pr-lifecycle-relay/`) and the plugin's relay
@@ -224,6 +224,12 @@ against a hosted relay (relay README, "The development deploy"). Left: the valid
 conductor (decision O).
 
 **1.6.1: the create guard reads a GraphQL head and a fork's owner (R109; #39, #40, both P1).**
+
+**1.6.2: the P2 issue queue (#21-#24, #50, #52, #53; R110, R111, R114).** A required check counts only from the app its rule names (#22,
+R110), and a ruleset `workflows` rule makes its workflows' checks required (#21, R111). Nothing is dispatched after a stand-down: a stale
+triage prompt, a review request and a refused `fileAdopt` (#50, R114). #24 was already fixed in 1.5.0, and #52 and #53 in 1.6.0; each got
+its evidence, and #24 more tests. #23 was closed as answered by R92, which stands (Adam, 2026-12-09). `npm run typecheck` passes again
+against the types a current Claude Code generates.
 
 ### Wave 2c: parallel fixers in lanes (moved to wave 3)
 

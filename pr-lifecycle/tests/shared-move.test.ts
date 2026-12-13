@@ -24,7 +24,7 @@ import {
 } from '../hooks/store'
 import type { Finding, LifecycleRecord } from '../types'
 import { PRINCIPALS } from './contract'
-import { fakeRelay, HEADERS_OF } from './relay-fake'
+import { bodyText, fakeRelay, HEADERS_OF } from './relay-fake'
 import type { FakeRelay } from './relay-fake'
 import { createPr, done, review, turn, world } from './world'
 import type { World } from './world'
@@ -63,7 +63,7 @@ function engineOf(w: World, fetch: Fetch, store: Map<string, unknown>, sessionId
     },
     http: {
       fetch: (url: string, init?: HttpInit) => {
-        onSend?.(JSON.parse(init?.body ?? '{}') as Record<string, unknown>)
+        onSend?.(JSON.parse(bodyText(init) ?? '{}') as Record<string, unknown>)
         return fetch(url, init)
       },
     },

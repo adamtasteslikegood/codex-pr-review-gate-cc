@@ -7,7 +7,7 @@ import { fileIssues, isStoodDownBy } from '../hooks/round'
 import { claimLease, forgetLeases, forgetOptIns, recordKey, releaseLease, saveRecord, StaleRecord, updateRecord } from '../hooks/store'
 import type { Finding, LifecycleRecord } from '../types'
 import { PRINCIPALS } from './contract'
-import { fakeRelay } from './relay-fake'
+import { bodyText, fakeRelay } from './relay-fake'
 import type { FakeRelay } from './relay-fake'
 import { createPr, done, P1, review, TRAILER, turn, world } from './world'
 import type { World } from './world'
@@ -85,7 +85,7 @@ function twoWorlds(on: Parameters<typeof world>[0]): Two {
   const real: Fetch = fake.fetch
   const tapped = (by: () => string): Fetch => async (url, init) => {
     const answer = await real(url, init)
-    const op = (JSON.parse(init?.body ?? '{}') as { op?: string }).op ?? ''
+    const op = (JSON.parse(bodyText(init) ?? '{}') as { op?: string }).op ?? ''
     const one: Seen = { by: by(), op, at: url.includes('/branch/') ? '@' : '#', status: answer.status }
     seen.push(one)
     await after.fn?.(one)
