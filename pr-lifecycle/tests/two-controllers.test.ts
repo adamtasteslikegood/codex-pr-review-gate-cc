@@ -301,6 +301,36 @@ test('R117: a merge seen during explicit collection cannot file an issue after t
   expect(recordIn(a).phase).not.toBe('archived')
 })
 
+for (const reason of ['waived', 'stale']) {
+  test(`R117: a suppressed ${reason} terminal report releases its shared lease`, async ($, on) => {
+    const { fake, w, a, seen } = await stoppedPR($, on)
+    w.git.roster = JSON.stringify({ ...JSON.parse(SHARED), reviewers: ['claude[bot]'], checks: [] })
+    w.gh.reviews = [{ id: 5, user: { login: 'claude[bot]' }, state: 'COMMENTED', body: '', commit_id: w.git.head, submitted_at: '1970-01-01T00:00:15Z' }]
+    w.gh.comments = [{
+      id: 11, user: { login: 'claude[bot]' }, body: '**P1** close the file', path: 'src/app.ts', line: 3, commit_id: w.git.head, created_at: '1970-01-01T00:00:15Z',
+    }]
+    await say($, 'resume #7')
+    await w.clock.advance(30_000)
+    const unanswered = turn(`ok\n${TRAILER}\n${JSON.stringify({ step: 'r1-triage', dispositions: [] })}`)
+    await done($, unanswered)
+    await w.clock.advance(1000)
+    const sent = w.prompts.length
+    let changed = false
+    w.gh.onChecks = async () => {
+      if (w.run?.status !== 'blocked') return
+      changed = true
+      await updateRecord(a.$, ROOT_A, PR_BRANCH, rec => reason === 'waived'
+        ? { ...rec, waivers: [...rec.waivers, { scope: 'post', head: rec.head, reason: 'waived', by: 'person', at: 31_000 }] }
+        : { ...rec, postStatus: 'stopped' })
+    }
+    await done($, unanswered)
+    expect(changed).toBe(true)
+    expect(w.prompts).toHaveLength(sent)
+    expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
+    expect(opsOf(seen).at(-1)).toBe('release#=200')
+  })
+}
+
 for (const offline of [false, true]) {
   test(`R117: a shared continuation needs a confirmed heartbeat for its final prompt (offline: ${offline})`, async ($, on) => {
     const { fake, w, seen } = await stoppedPR($, on)

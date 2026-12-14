@@ -3207,6 +3207,24 @@ const checkLabel = (round: number, checked: readonly Finding[]): string => {
   return `Round ${round} · codex ${fixes === checked.length ? 'verifies the fixes' : `checks the ${kinds.join(' and ')}`}`
 }
 
+async function postReport(
+  $: Engine, key: RecordKey, saved: LifecycleRecord | undefined, render: (rec: LifecycleRecord, standing?: Standing) => string,
+): Promise<void> {
+  let handedOff = false
+  try {
+    if (!saved) return
+    const pr = saved.pr === undefined ? undefined : { number: saved.pr, baseRefName: saved.base, headRefOid: saved.head }
+    const standing = pr === undefined ? undefined : await gatherStanding($, saved, pr)
+    if (await isPostWaived($, saved) || !(await isStillCurrent($, saved))) return
+    await say($, key, render(saved, standing))
+    handedOff = true
+  } finally {
+    if (!handedOff && key.resumeTarget?.isShared && !resumeQueued(key.resumeTarget) && (await getRun($))?.status !== 'running') {
+      await releaseLease($, key.root, key.branch)
+    }
+  }
+}
+
 /** Codex could not check a rebuttal or re-verify a fix: the merge is held, never ready on the agent's word alone (R36, R58). */
 async function holdPost($: Engine, run: Run, why: string): Promise<void> {
   const ids = (run.rechecks ?? []).join(', ') || 'the rebutted findings'
@@ -3217,14 +3235,7 @@ async function holdPost($: Engine, run: Run, why: string): Promise<void> {
   await noteAttempt($, run, why)
   await finish($, run.id, 'blocked', `${why}. Next: ${nextStep}`, false, true)
   const saved = await updateRecord($, run.root, run.branch, one => ({ ...one, postStatus: 'blocked', message: why }), { isPure: true })
-  if (saved === undefined) return
-  // The whole standing, CI included (R79), as the report a round ends with lists it.
-  const pr = saved.pr === undefined ? undefined : { number: saved.pr, baseRefName: saved.base, headRefOid: saved.head }
-  const standing = pr === undefined ? undefined : await gatherStanding($, saved, pr)
-  if (await isPostWaived($, saved)) return
-  // A reset, stop or push while the standing was gathered supersedes this hold (gate G7-3).
-  if (!(await isStillCurrent($, saved))) return
-  await say($, run, heldPrompt(saved, why, nextStep, standing))
+  await postReport($, run, saved, (rec, standing) => heldPrompt(rec, why, nextStep, standing))
 }
 
 /**
@@ -3907,13 +3918,7 @@ export async function advance($: Engine, root: string, branch: string, isResume:
     if (id !== undefined) await say($, saved, heldPrompt(saved, next.why, next.nextStep))
     return
   }
-  const pr = saved.pr === undefined ? undefined : { number: saved.pr, baseRefName: saved.base, headRefOid: saved.head }
-  const standing = pr === undefined ? undefined : await gatherStanding($, saved, pr)
-  // A post waiver given while the standing was gathered covers this head: no hold after it (final review M1, R80).
-  if (await isPostWaived($, saved)) return
-  // So does a reset, a stop or a push in that time: the report is for a lifecycle that has moved on (gate G7-3).
-  if (!(await isStillCurrent($, saved))) return
-  await say($, key, reportPrompt(saved, next, standing))
+  await postReport($, key, saved, (record, standing) => reportPrompt(record, next, standing))
 }
 
 /** The colour of each severity label the gate makes on an issue's repository (R85, R92). */
