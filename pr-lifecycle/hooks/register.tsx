@@ -980,8 +980,12 @@ async function inspectText($: Engine, verb: 'status' | 'log', args: string[]): P
     const rec = one.record
     const target = rec.pr === undefined ? `--branch ${rec.branch}` : `#${rec.pr} ${rec.branch}`
     const state = rec.phase === 'post' ? rec.postStatus : rec.phase === 'pre' ? rec.preStatus : undefined
+    const pending = one.pending.map(local =>
+      `\n  Pending local changes in ${local.root}: ${local.head.slice(0, 12)}, ${local.phase}, ${usedRounds(local)} rounds used, ` +
+      `${unresolvedBlockers(local).length} blocking open (not reconciled).`,
+    )
     return `${current(one) ? 'current: ' : ''}${target} → ${rec.base}: ${rec.phase}${state === undefined ? '' : ` (${state})`}, ` +
-      `${rec.head.slice(0, 12)}, ${rec.lifecycleId ?? 'legacy'}, ${one.source}${one.checkout === undefined ? '' : ` ${one.checkout}`}`
+      `${rec.head.slice(0, 12)}, ${rec.lifecycleId ?? 'legacy'}, ${one.source}${one.checkout === undefined ? '' : ` ${one.checkout}`}${pending.join('')}`
   }
   matches.sort((a, b) => (a.record.pr ?? Infinity) - (b.record.pr ?? Infinity) || label(a).localeCompare(label(b)))
   const [only] = matches
@@ -998,7 +1002,8 @@ async function inspectText($: Engine, verb: 'status' | 'log', args: string[]): P
     const log = shared ? await relayLogText($, { root, branch: rec.branch }, rec)
       : !rec.log?.length ? [...logHead(rec, rec.phase === 'archived', []), 'Event history unavailable for this record.'].join('\n')
       : logSummary(rec, rec.phase === 'archived')
-    return `${header}/${COMMAND} log: ${log}`
+    const pending = only.pending.filter(local => local.log?.length).map(local => `Pending local log in ${local.root}:\n${logSummary(local, false)}`)
+    return [`${header}/${COMMAND} log: ${log}`, ...pending].join('\n')
   }
   const pane = await $.ui
     .open({ id: PANE, title: 'PR lifecycle' })

@@ -685,8 +685,10 @@ instead of guessing. A missing match never substitutes the current branch.
 `local only` means the records this plugin store can see for the repository, not every checkout.
 Records without a repository name are limited to known worktree roots. With the optional shared store,
 the list can lag a move: try the PR number directly. `no record at this key` means the relay answered the
-exact lookup. `not visible here` means discovery was limited; an unavailable relay can leave only a stale
-mirror. A checkout path is a hint, not proof that it still has that head. Relay events belong to an object
+exact lookup. `not visible here` means discovery was limited. Relay discovery has one five-second deadline;
+on timeout, the list keeps the local records and the relay results already read. A mirror can be stale.
+Pending local changes are shown separately from the relay's record, without reconciling them.
+A checkout path is a hint, not proof that it still has that head. Relay events belong to an object
 (R106), not to individual lifecycle IDs. The log joins a branch section to a PR only when the move names
 the same lifecycle and PR. Unavailable history is not reconstructed from another branch.
 

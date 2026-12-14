@@ -177,6 +177,30 @@ test('the relay archive of the selected PR is available to a checkout with no mi
   expect(await read('log #42')).toContain('History unavailable')
 })
 
+test('inspection shows a pending local head and blockers alongside the relay, without reconciling them', async ($, on) => {
+  const { w, fake, $: engine } = setup(on)
+  on('env.get', (_$, e) => ({ value: e.name === 'PR_GATE_RELAY_URL' ? URL_ : e.name === 'PR_GATE_RELAY_TOKEN' ? 'adam-token' : undefined }))
+  await saveRecord(engine, seed({ phase: 'post', pr: 41, slug: SLUG, head: 'relay-head' }))
+  fake.down = true
+  await updateRecord(engine, '/repo', 'feat/x', old => ({
+    ...old, head: 'local-head', findings: [SECRET], log: [{ at: 3, kind: 'stop', text: 'paused while offline' }],
+  }))
+  fake.down = false
+  fake.calls.length = 0
+  const read = inspect($, w)
+  for (const command of ['status', 'status #41']) {
+    const text = await read(command)
+    expect(text).toContain('relay-head')
+    expect(text).toContain('Pending local')
+    expect(text).toContain('local-head')
+    expect(text).toContain('1 blocking open')
+    expect(text).not.toContain('SECRET-TITLE')
+  }
+  expect(await read('log #41')).toContain('paused while offline')
+  expect(w.store.get(`${KEY}:relay-pending`)).toBe(true)
+  expect(fake.calls.every(one => ['read', 'list', 'filing'].includes(String((one.body as { op: string }).op)))).toBe(true)
+})
+
 const finding = (id: string, title: string, extra: Partial<Finding> = {}): Finding => ({
   id,
   round: 1,

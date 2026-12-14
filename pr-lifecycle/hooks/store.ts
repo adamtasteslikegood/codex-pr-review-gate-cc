@@ -151,7 +151,12 @@ async function relayRecords($: Engine, root: string, locals: LifecycleRecord[], 
   return out
 }
 
-export type Inspection = { record: LifecycleRecord; source: 'local' | 'mirror' | 'relay' | 'moving' | 'relay archive'; checkout?: string }
+export type Inspection = {
+  record: LifecycleRecord
+  source: 'local' | 'mirror' | 'pending mirror' | 'relay' | 'moving' | 'relay archive'
+  checkout?: string
+  pending: LifecycleRecord[]
+}
 type Visibility = 'local only' | 'relay index may lag' | 'exact relay key' | 'relay unavailable' | 'relay refused' | 'repository unknown' | 'ambiguous repository'
   | 'partial: relay discovery timed out'
 type Discovery = { slug?: string; visibility: Visibility; matches: Inspection[] }
@@ -188,16 +193,21 @@ export async function inspectRecords($: Engine, root: string, bases: readonly st
     if (new Set(repos).size > 1) return { visibility: 'ambiguous repository', matches: [] }
   }
   const matches: Inspection[] = []
-  const seen = new Set<string>()
+  const seen = new Map<string, Inspection>()
   const add = (record: LifecycleRecord, source: Inspection['source']): void => {
-    if (selector !== undefined && selectorOf(record) !== selector) return
     const id = record.lifecycleId
-    if (id !== undefined && seen.has(id)) return
-    if (id !== undefined) seen.add(id)
-    const here = live.some(one => one.root === root && (one === record || (id !== undefined && one.lifecycleId === id)))
-    const local = source === 'local' || source === 'mirror'
+    const prior = id === undefined ? undefined : seen.get(id)
+    const local = source === 'local' || source === 'mirror' || source === 'pending mirror'
     const visible = local && record.root !== root ? redact(record) : record
-    matches.push({ record: visible, source, checkout: here ? root : local ? record.root : undefined })
+    if (prior !== undefined) {
+      if (source === 'pending mirror') prior.pending.push(visible)
+      return
+    }
+    if (selector !== undefined && selectorOf(record) !== selector) return
+    const here = live.some(one => one.root === root && (one === record || (id !== undefined && one.lifecycleId === id)))
+    const match: Inspection = { record: visible, source, checkout: here ? root : local ? record.root : undefined, pending: [] }
+    if (id !== undefined) seen.set(id, match)
+    matches.push(match)
   }
   const locals = live.filter(one => one.root === root)
   const shared = slug === undefined ? undefined : await sharedForRoot($, root, locals, bases)
@@ -274,7 +284,8 @@ export async function inspectRecords($: Engine, root: string, bases: readonly st
   }
   for (const one of live) {
     if (one.relayRev === undefined) add(one, 'local')
-    else if (!checked.has(keyOf(one)) || (await $.store.get(pendingKey(one.root, one.branch))) === true) add(one, 'mirror')
+    else if ((await $.store.get(pendingKey(one.root, one.branch))) === true) add(one, 'pending mirror')
+    else if (!checked.has(keyOf(one))) add(one, 'mirror')
   }
   if (history && matches.length === 0) {
     const latest = new Set<string>()
