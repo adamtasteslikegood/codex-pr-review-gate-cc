@@ -8,10 +8,10 @@
 import type { EngineInterface } from 'claude-code'
 
 import { slugOf } from './core'
-import { newLifecycleId } from './lifecycle'
+import { newLifecycleId, securityHolds } from './lifecycle'
 import { keyPath, leaseSecret, NO_CREDENTIAL, NOT_PINNED, relayAt, relayCall, RELAY_TIMEOUT_MS, sharedStoreOf } from './relay'
 import type { Relay, RelayAnswer, SharedStore } from './relay'
-import type { Finding, LifecycleRecord, LogEntry } from '../types'
+import type { Finding, LifecycleRecord, LogEntry, Waiver } from '../types'
 
 type Engine = EngineInterface
 
@@ -679,6 +679,50 @@ async function setPending($: Engine, root: string, branch: string, isPending: bo
 /** The mirror of the relay's record at `rev` of the object `key`, written as it is (no `updatedAt` of its own). */
 async function writeMirror($: Engine, rec: LifecycleRecord, rev: number, key: string): Promise<void> {
   await $.store.set(recordKey(rec.root, rec.branch), { ...rec, relayRev: rev, relayKey: key })
+  const posts = rec.waivers.filter(one => one.scope === 'post')
+  if (posts.length > 0) await $.store.set(postKey(rec), { scope: postScope(rec), rev, key, posts: posts.map(postId) })
+}
+
+type PostReceipt = { scope: string; rev: number; key: string; posts: string[]; conflict?: boolean }
+type PostProof = 'confirmed' | 'missing' | 'conflict'
+const postKey = (rec: LifecycleRecord): string => `${recordKey(rec.root, rec.branch)}:relay-post`
+const postScope = (rec: LifecycleRecord): string => JSON.stringify([rec.slug, rec.branch, rec.pr, rec.base, rec.lifecycleId])
+const postId = (one: Waiver): string => JSON.stringify([one.scope, one.head, one.by, one.at, one.reason])
+
+export async function confirmMergePost($: Engine, rec: LifecycleRecord, pr: number, head: string): Promise<PostProof> {
+  const { root, branch, relayRev } = rec
+  if (relayRev === undefined) return 'confirmed'
+  if (!rec.lifecycleId || !rec.slug || (rec.pr !== undefined && rec.pr !== pr) || keyOf(rec) !== selectorOf(rec)) return 'conflict'
+  const origin = await inspectionOrigin($, root)
+  if (origin?.host !== 'github.com' || origin.slug !== rec.slug.toLowerCase()) return 'conflict'
+  const scope = postScope(rec)
+  const key = keyOf(rec)
+  const posts = rec.waivers.filter(one => one.scope === 'post' && one.head === head).map(postId)
+  const shared = await sharedOf($, root, rec)
+  const answer = 'local' in shared ? undefined : await relayCall($, shared.relay, shared.path, { op: 'read' })
+  return lockRecord(root, branch, async () => {
+    const latest = await loadRecord($, root, branch)
+    if (!latest || postScope(latest) !== scope || keyOf(latest) !== key || latest.relayRev !== relayRev ||
+      latest.phase !== rec.phase || latest.head !== rec.head || JSON.stringify(latest.waivers) !== JSON.stringify(rec.waivers) ||
+      JSON.stringify(latest.findings) !== JSON.stringify(rec.findings)) return 'conflict'
+    const kept = await $.store.get(postKey(rec)) as PostReceipt | undefined
+    const receipt = kept?.scope === scope && kept.rev === relayRev && kept.key === key ? kept : undefined
+    const acknowledged = receipt !== undefined && posts.some(id => receipt.posts.includes(id))
+    if (!answer || 'down' in answer) return receipt?.conflict ? 'conflict' : acknowledged ? 'confirmed' : 'missing'
+    if ('refused' in answer || answer.status !== 200) return 'conflict'
+    const { rev, record } = answer.json
+    const remote = record as LifecycleRecord | null
+    const matches = typeof rev === 'number' && Number.isSafeInteger(rev) && rev > 0 && rev >= relayRev &&
+      remote?.version === 1 && remote.phase !== 'archived' && postScope(remote) === scope &&
+      Array.isArray(remote.waivers) && Array.isArray(remote.findings) && securityHolds(remote).length === 0
+    if (matches && remote.waivers.some(one => posts.includes(postId(one)))) return 'confirmed'
+    if (matches && acknowledged && rev === relayRev) {
+      const sent = redact(rec).waivers.filter(one => one.scope === 'post' && one.head === head).map(postId)
+      if (remote.waivers.some(one => sent.includes(postId(one)))) return 'confirmed'
+    }
+    if (!matches || acknowledged) await $.store.set(postKey(rec), { scope, rev: relayRev, key, posts: [], conflict: !matches })
+    return matches ? 'missing' : 'conflict'
+  })
 }
 
 /** A call this checkout owes the relay (a snapshot, or a move's `moveDone`) that didn't land: sent again after the next one that does. */

@@ -89,7 +89,10 @@ import {
 } from './round'
 import type { Config, RecordKey } from './round'
 import { renderPane } from './pane'
-import { inspectRecords, latestArchive, liveRecords, loadRecord, logEvent, relayLog, RelayRefused, releaseLease, stuckFilings, transact, updateRecord, upsertRecord } from './store'
+import {
+  confirmMergePost, inspectRecords, latestArchive, liveRecords, loadRecord, logEvent, relayLog, RelayRefused, releaseLease,
+  stuckFilings, transact, updateRecord, upsertRecord,
+} from './store'
 import type { Inspection, RelayLine, RelayLog } from './store'
 import { matchesResume, selectResume } from './resume'
 import type { Selection } from './resume'
@@ -830,12 +833,26 @@ const judgeMerge = async ($: Engine, action: PrAction): Promise<string | undefin
   // Ready, or waived, means for the base it was reviewed against: a PR retargeted since holds (its base's settings and roster were
   // not applied; gate R2-3, R4-1).
   const isOnBase = rec !== undefined && rec.base === pr.baseRefName
-  const isWaived = isOnBase && rec?.waivers.some(one => one.scope === 'post' && one.head === pr.headRefOid) === true
-  const standing = rec === undefined ? undefined : await gatherStanding($, rec, pr, action.repo)
+  const isWaived = isOnBase && rec.waivers.some(one => one.scope === 'post' && one.head === pr.headRefOid)
+  let standing = rec === undefined ? undefined : await gatherStanding($, rec, pr, action.repo)
+  const ready = rec !== undefined && rec.phase === 'ready' && isOnBase && rec.head === pr.headRefOid && mergeHolds(rec).length === 0
   // Whichever lets it through, CI on the head must be green too (R1-9); a waiver does not release a required check (R86).
-  if (isWaived && rec !== undefined && securityHolds(rec).length === 0) return standing === undefined ? undefined : ciHold(action, pr, standing)
+  if (isWaived && securityHolds(rec).length === 0) {
+    const proof = await confirmMergePost($, rec, pr.number, pr.headRefOid)
+    if (proof === 'confirmed') return standing === undefined ? undefined : ciHold(action, pr, standing)
+    if (proof === 'conflict' || !ready) {
+      return [
+        `pr-gate: ${action.via} is held: the shared store could not confirm the post waiver for PR #${pr.number} at ${pr.headRefOid.slice(0, 7)}.`,
+        'Do not merge another way. Check the shared store and retry after the waiver is confirmed or the review is complete.',
+      ].join('\n')
+    }
+    if (standing && standing.setAside.length > 0) {
+      const waivers = rec.waivers.filter(one => one.scope !== 'post' || one.head !== pr.headRefOid)
+      standing = await gatherStanding($, { ...rec, waivers }, pr, action.repo)
+    }
+  }
   // The same predicate as the controller's ready (R39): ready for this head, and nothing holds the merge.
-  if (rec !== undefined && rec.phase === 'ready' && isOnBase && rec.head === pr.headRefOid && mergeHolds(rec).length === 0) {
+  if (ready) {
     // A trusted reviewer is never waited for (R76): what it posted after ready is triaged before the merge, never merged past.
     const late = await untriagedFeedback($, rec)
     if (late === undefined) {
