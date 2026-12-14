@@ -101,9 +101,9 @@ A "pure change" is marked at the call site (`updateRecord(..., { isPure: true })
 | `beat` (every 30 s today, `BEAT_MS`; 60 s recommended under decision 1) | `beat` |
 | `isOwnedElsewhere` / `isStillMine` | Between actions, answered from the `until` and `holder` that the last `claim`, `beat` or `read` returned. A network read happens only after that lease has lapsed, or when this session isn't the holder. **At an action boundary** (see the contract below), always a `beat`. |
 | `OWNER_STALE_MS` (120 s, R74) | `LEASE_MS` (120 s) |
-| standing down at the end of a run | `releaseIf { holder, token, secret }` on the original object (R119) |
+| standing down at the end of a run | `releaseIf { holder, token, leaseId, secret }` on the original object (R119) |
 
-The lease is **fenced**: every new holder gets a higher `token`. It is also **bound to its holder's capability**: the same principal, and a secret whose hash matches.
+The lease is **fenced**: every new holder gets a higher `token` within one object incarnation. A new lease also gets a random `leaseId` so a delayed release cannot match a token reused after retention. A `claim` reports `acquired: true` for a new lease and `false` when renewing one; a move drops only a claim it knows it acquired. The lease is also **bound to its holder's capability**: the same principal, and a secret whose hash matches.
 
 **Decision P: a person's takeover of a live lease.** Today `claimRecord` lets an interactive session overwrite a live owner (`round.ts:416-419`); only a headless one is refused. The relay refuses any live lease held by another holder (423), and `isMine` also requires the holder's own secret. So even two sessions on one machine, under one principal, can't hand the record over. There are three options:
 
