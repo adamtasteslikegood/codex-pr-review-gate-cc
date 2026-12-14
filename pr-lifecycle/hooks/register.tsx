@@ -1438,8 +1438,19 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
     )
   }
   // waive post: the head GitHub reports for the PR, which is what the merge guard checks.
-  const security = rec === undefined ? [] : securityHolds(rec)
-  if (security.length > 0) {
+  const postRun = (candidate: Run | null | undefined): Run | undefined =>
+    candidate?.status === 'running' && candidate.lifecycle === 'post' && candidate.root === root && candidate.branch === branch ? candidate : undefined
+  const expected = postRun(run)
+  const changed = `/${COMMAND}: the review changed. No post waiver was recorded. Check /${COMMAND} status and try again.`
+  const postRefusal = (current: LifecycleRecord | undefined, live: Run | undefined): string | undefined => {
+    if (current?.lifecycleId !== stored?.lifecycleId || current?.generation !== stored?.generation || current?.pr !== stored?.pr ||
+        current?.phase !== stored?.phase || live?.id !== expected?.id || live?.round !== expected?.round ||
+        live?.resumeTarget?.lifecycleId !== expected?.resumeTarget?.lifecycleId) return changed
+    if (live && (current?.phase !== 'post' || live.base !== current.base || (live.resumeTarget && !matchesResume(live.resumeTarget, current)))) return changed
+    if (!current || current.phase === 'archived') return undefined
+    const security = securityHolds(current)
+    if (security.length === 0 && live) security.push(...securityHolds({ findings: live.findings, waivers: current.waivers }))
+    if (security.length === 0) return undefined
     const one = security.length === 1
     return (
       `/${COMMAND}: ${ids(security)} ${one ? 'is a security P1' : 'are security P1s'} holding the merge of ${branch}, and only a waiver naming ` +
@@ -1447,12 +1458,20 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
       'No post waiver was recorded.'
     )
   }
-  await take()
+  let refusal = postRefusal(stored, expected)
+  if (refusal !== undefined) return refusal
   const pr = await openPrOf($, root, branch)
+  if (expected && pr && pr.number !== rec?.pr) return changed
   const at = pr?.headRefOid ?? head
   // A record started here only carries the waiver: its base is the PR's, else the default branch (R1-5), else the first gated base.
   const fallback = rec === undefined && pr === undefined ? (await defaultBranchOf($, root)).name : undefined
-  await upsertRecord($, root, branch, one => {
+  if (stored?.relayRev !== undefined) await take()
+  const waived = await upsertRecord($, root, branch, async one => {
+    await update($, runAtom, live => {
+      refusal = postRefusal(one, postRun(live))
+      return live ?? null
+    })
+    if (refusal !== undefined) return undefined
     const base =
       one === undefined || one.phase === 'archived'
         ? {
@@ -1472,9 +1491,11 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
         }
         : one
     return { ...base, waivers: [...base.waivers, { scope: 'post' as const, head: at, reason, by: origin, at: now }] }
-  }, { isPure: true })
+  })
+  if (!waived) return refusal ?? changed
+  if (stored?.relayRev === undefined) await take()
   // The review the waiver settles stops collecting, as a pre waiver ends a pre run (R62).
-  if (isOurs && run.lifecycle === 'post') await finish($, run.id, 'waived', `Waived: ${reason}`)
+  if (expected) await finish($, expected.id, 'waived', `Waived: ${reason}`)
   const after = await loadRecord($, root, branch)
   const standing = after !== undefined && pr !== undefined ? await gatherStanding($, after, pr) : undefined
   const method = (await configFor($, root, pr?.baseRefName ?? after?.base ?? '')).config.mergeMethod
