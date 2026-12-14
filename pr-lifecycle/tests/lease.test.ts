@@ -603,6 +603,40 @@ test('R120: a pending post cannot set aside optional CI on the independent ready
   expect((await $.tool.call(merge)).deny).toBeUndefined()
 })
 
+test('R120: offline credit belongs only to the current pinned relay endpoint and audience, even inside the opt-in cache window', async ($, on) => {
+  const { w, engine, fake, env } = await mergeWorld(on, { waivers: [post] })
+  fake.down = true
+  await updateRecord(engine, '/repo', 'feat/x', grant('unrelated'))
+  const denied: boolean[] = []
+  for (const [url, aud, pin] of [
+    ['https://RELAY.example.org:443/', 'aud-tag', URL_],
+    ['https://other.example.org', 'aud-tag', 'https://other.example.org'],
+    [`${URL_}/other`, 'aud-tag', URL_],
+    [URL_, 'other-audience', URL_],
+    [URL_, 'aud-tag', 'https://other.example.org'],
+    [URL_, 'aud-tag', URL_],
+  ] as const) {
+    w.git.roster = JSON.stringify({ sharedStore: { url, aud } })
+    env.PR_GATE_RELAY_URL = pin
+    denied.push((await $.tool.call(merge)).deny !== undefined)
+  }
+  expect(denied).toEqual([false, true, true, true, true, false])
+  expect(w.opened).toEqual([merge.command, merge.command])
+})
+
+test('R120: a receipt from before authority binding cannot confirm a post while offline', async ($, on) => {
+  const { w, fake } = await mergeWorld(on, { waivers: [post] })
+  const key = `${KEY}:relay-post`
+  const receipt = { ...w.store.get(key) as Record<string, unknown> }
+  delete receipt.authority
+  w.store.set(key, receipt)
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = false
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command])
+})
+
 test('R120: an acknowledged post superseded on the relay during CI stays superseded on an offline retry', async ($, on) => {
   const { w, fake, mirror, engine } = await mergeWorld(on, { waivers: [post] })
   fake.down = true
@@ -620,11 +654,13 @@ test('R120: an acknowledged post superseded on the relay during CI stays superse
 })
 
 test('R120: a ready mirror cannot override a security hold on the relay, even after a lost reply', async ($, on) => {
-  const { w, fake } = await lostPost(on, true, { phase: 'ready' })
+  const { w, fake, env } = await lostPost(on, true, { phase: 'ready' })
   const remote = fake.objects.get(PR_OBJECT)?.record as LifecycleRecord
   expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 2, record: { ...remote, findings: security } })).toBe(200)
   expect((await $.tool.call(merge)).deny).toBeDefined()
   fake.down = true
+  expect((await $.tool.call(merge)).deny).toBeDefined()
+  delete env.PR_GATE_RELAY_URL
   expect((await $.tool.call(merge)).deny).toBeDefined()
   expect(w.opened).toEqual([])
 })
