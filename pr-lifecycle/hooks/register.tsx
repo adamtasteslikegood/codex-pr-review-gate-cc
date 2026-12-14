@@ -1270,7 +1270,7 @@ const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTa
     } else if (isPerson(origin)) await claimRecord($, run.root, run.branch)
     if (!pane) dropQueued(run)
     const ended = await finish($, run.id, 'stopped', 'Stopped by the person.', false, isPerson(origin), pane)
-    if (pane && !ended) return stalePane
+    if (pane && !ended) return pane.attemptSaved ? 'The review changed after the attempt was saved. Check /pr-gate status.' : stalePane
     if (pane) {
       dropQueued(run)
       pane.accepted = true
@@ -1487,7 +1487,10 @@ const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTa
     if (refusal !== undefined || waived === undefined) return refusal ?? (pane ? stalePane : `/${COMMAND}: no pre waiver was recorded.`)
     if (pane) pane.accepted = true
     if (!pane || !isOurs) await take()
-    if (isOurs && run.lifecycle === 'pre') await finish($, run.id, 'waived', `Waived: ${reason}`, false, false, pane)
+    if (isOurs && run.lifecycle === 'pre') {
+      const ended = await finish($, run.id, 'waived', `Waived: ${reason}`, false, false, pane)
+      if (pane && !ended) return `/${COMMAND} waived pre-PR review for ${branch}. The run changed; check /${COMMAND} status.`
+    }
     const key = { ...waived, paneRecord: pane?.record }
     await sayOpenPr($, key, 'waived', now)
     await tellAgent($, key, `waived the pre-PR review of ${branch} at ${head.slice(0, 7)}: ${reason}`,
@@ -1554,7 +1557,10 @@ const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTa
   }
   // The review the waiver settles stops collecting, as a pre waiver ends a pre run (R62).
   const resumeTarget = pane && isOurs ? run.resumeTarget : undefined
-  if (isOurs && run.lifecycle === 'post') await finish($, run.id, 'waived', `Waived: ${reason}`, false, !!resumeTarget, pane)
+  if (isOurs && run.lifecycle === 'post') {
+    const ended = await finish($, run.id, 'waived', `Waived: ${reason}`, false, !!resumeTarget, pane)
+    if (pane && !ended) return `/${COMMAND} waived post-PR review for ${branch}. The run changed; check /${COMMAND} status.`
+  }
   const after = await loadRecord($, root, branch)
   const standing = after !== undefined && pr !== undefined ? await gatherStanding($, after, pr) : undefined
   const method = (await configFor($, root, pr?.baseRefName ?? after?.base ?? '')).config.mergeMethod
@@ -1768,6 +1774,8 @@ export const register: Register = (on, options) => {
         $.ui.toast(text)
       } catch {
         $.ui.toast(pane.accepted ? 'Action recorded; check /pr-gate log for the result.' : 'Not applied: could not confirm this review. Check /pr-gate status.')
+      } finally {
+        pane.release?.()
       }
     }
     const scope = rec.phase

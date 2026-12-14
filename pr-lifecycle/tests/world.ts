@@ -255,6 +255,7 @@ export type World = {
   afterRead?: (key: string, n: number) => void
   /** Awaited before each store read, with its key: a test holds a step at a read until it lets it go. */
   beforeRead?: (key: string) => void | Promise<void>
+  afterSet?: (key: string) => Promise<void>
   /**
    * Called before each store write with its key, the new value and the value it replaces: true fails the write and stores nothing.
    * A test makes it one-shot itself, since a failure on every write to a key would hide which write mattered (PR #30 review G1-2).
@@ -381,9 +382,10 @@ export function world(on: On): World {
     w.afterRead?.(e.key, n)
     return { value }
   })
-  on('store.set', (_$, e) => {
+  on('store.set', async (_$, e) => {
     if (w.failSet?.(e.key, e.value, w.store.get(e.key)) === true) throw new Error('store write failed')
     w.store.set(e.key, e.value)
+    if (w.afterSet) await w.afterSet(e.key)
     return { value: undefined }
   })
   on('store.delete', (_$, e) => {

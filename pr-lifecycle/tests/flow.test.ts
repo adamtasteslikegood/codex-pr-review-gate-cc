@@ -2685,6 +2685,83 @@ test('pane Stop cannot follow a phase change during the ownership check', async 
   await ui.unmount()
 })
 
+for (const action of ['stop', 'waive-post']) {
+  test(`pane ${action} and a late triage response cannot split the record write from the run transition`, async ($, on) => {
+    const w = world(on)
+    w.git.roster = roster
+    await toPost($, w)
+    w.gh.comments = [inline(11, '**P1** SQL injection', w.gh.prHead)]
+    w.gh.reviews = covers(w.gh.prHead)
+    let entered!: () => void
+    let release!: () => void
+    const waiting = new Promise<void>(resolve => { entered = resolve })
+    const reads = new Promise<void>(resolve => { release = resolve })
+    w.gh.onPrView = async () => {
+      if (w.run?.phase === 'collect' && !w.run.collect) {
+        w.gh.onPrView = undefined
+        entered()
+        await reads
+      }
+    }
+    const poll = w.clock.advance(30_000)
+    await waiting
+    const ui = await mountPane($)
+    const before = await recordOf(w)
+    const prompts = w.prompts.length
+    w.afterSet = async key => {
+      if (key !== KEY) return
+      w.afterSet = undefined
+      release()
+      await w.clock.advance(1000)
+    }
+    await ui.press({ key: action })
+    if (action === 'waive-post') await ui.input({ key: 'reason', text: 'checked' })
+    await poll
+    await w.clock.advance(1000)
+    const after = await recordOf(w)
+    expect(w.afterSet).toBeUndefined()
+    if (w.toasts.at(-1)?.includes('Not applied')) {
+      expect(after).toEqual(before)
+      expect(w.run?.phase).toBe('triage')
+    } else {
+      expect(w.run?.status).toBe(action === 'stop' ? 'stopped' : 'waived')
+      expect(after.attempts).toBe(before.attempts + (action === 'stop' ? 1 : 0))
+      expect(after.waivers).toHaveLength(action === 'stop' ? 0 : 1)
+      expect(w.prompts.slice(prompts)).toHaveLength(1)
+      expect(w.prompts.at(-1)).toContain('the person')
+    }
+    await ui.unmount()
+  })
+}
+
+for (const change of ['owner', 'record']) {
+  test(`pane Stop cannot end the run after a new ${change} takes over at commit`, async ($, on) => {
+    const w = world(on)
+    await toPost($, w)
+    await w.clock.advance(1000)
+    const ui = await mountPane($)
+    const before = await recordOf(w)
+    const run = await runOf(w)
+    const prompts = w.prompts.length
+    const replacement = { ...before, lifecycleId: 'L2' }
+    w.afterSet = async key => {
+      if (key !== KEY) return
+      w.afterSet = undefined
+      if (change === 'record') w.store.set(KEY, replacement)
+      else w.store.set(`${KEY}:owner`, { sessionId: 'session-2', beatAt: 2000 })
+    }
+    await ui.press({ key: 'stop' })
+    expect(w.afterSet).toBeUndefined()
+    expect(w.run).toEqual(run)
+    expect(w.toasts.at(-1)).toContain('review changed')
+    if (change === 'record') expect(await recordOf(w)).toEqual(replacement)
+    else expect(w.stored(`${KEY}:owner`)).toEqual({ sessionId: 'session-2', beatAt: 2000 })
+    await w.clock.advance(1000)
+    expect(w.prompts).toHaveLength(prompts)
+    await ui.unmount()
+  })
+}
+
 test('pane hands an idle shared record back to the command without taking ownership', async ($, on) => {
   const w = world(on)
   await $.tool.call(createPr)

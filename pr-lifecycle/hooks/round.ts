@@ -657,7 +657,17 @@ export type RecordKey = Pick<Run, 'root' | 'branch' | 'resumeTarget'> & Partial<
 
 const sameRecord = (a: RecordKey, b: RecordKey): boolean => a.root === b.root && a.branch === b.branch
 
-export type PaneTarget = { record: LifecycleRecord; slug: string; key: string; accepted?: boolean }
+export type PaneTarget = { record: LifecycleRecord; slug: string; key: string; accepted?: boolean; attemptSaved?: boolean; release?: () => void }
+
+let runWrites = Promise.resolve()
+
+async function reserveRunWrite(): Promise<() => void> {
+  const prior = runWrites
+  let release!: () => void
+  runWrites = new Promise<void>(resolve => { release = resolve })
+  await prior
+  return release
+}
 
 const paneIdentity = (rec: LifecycleRecord) => [rec.root, rec.branch, rec.base, rec.lifecycleId, rec.generation, rec.slug, rec.pr, rec.head, rec.phase]
 
@@ -671,6 +681,7 @@ export const paneKey = (rec: LifecycleRecord, run: Run | null, slug: string): st
 
 export async function paneRun($: Engine, pane: PaneTarget, rec: LifecycleRecord | undefined): Promise<Run | null | undefined> {
   if (!rec || await isOwnedElsewhere($, rec.root, rec.branch)) return undefined
+  pane.release = await reserveRunWrite()
   const live = await getRun($)
   return paneKey(rec, live, pane.slug) === pane.key ? live : undefined
 }
@@ -771,14 +782,20 @@ async function isRunning($: Engine, id: string): Promise<boolean> {
  * Applies a change to the run in flight; a run that ended or was replaced is left alone, and null comes back for it (final review
  * M2), so a caller's `after === null` also catches a run stopped or waived since it was read.
  */
-export async function patch($: Engine, id: string, change: (run: Run) => Run): Promise<Run | null> {
+export async function patch($: Engine, id: string, change: (run: Run) => Run, pane?: PaneTarget): Promise<Run | null> {
+  const release = pane?.release ?? await reserveRunWrite()
   let after: Run | null = null
-  await update($, runAtom, run => {
-    const isOurs = run !== null && run !== undefined && run.id === id && run.status === 'running'
-    after = isOurs ? change(run) : null
-    return isOurs ? after : (run ?? null)
-  })
-  return after
+  try {
+    await update($, runAtom, run => {
+      const isOurs = run !== null && run !== undefined && run.id === id && run.status === 'running'
+      after = isOurs ? change(run) : null
+      return isOurs ? after : (run ?? null)
+    })
+    return after
+  } finally {
+    release()
+    if (pane) pane.release = undefined
+  }
 }
 
 /** Sets the closing "open PR" step of the run shown, running or not. */
@@ -1188,7 +1205,14 @@ export async function finish(
   // A stop mid-round is an attempt: its effort and its findings are kept.
   const before = status === 'stopped' ? await getRun($) : null
   if (before !== null && before.id === id && before.status === 'running') {
-    if (!(await noteAttempt($, before, message, pane)) && pane) return null
+    const saved = await noteAttempt($, before, message, pane)
+    if (pane) pane.attemptSaved = saved
+  }
+  if (paneRecord) {
+    if (status === 'stopped' && !pane?.attemptSaved) return null
+    const { root, branch } = paneRecord
+    if (paneRecord.relayRev !== undefined && !('mine' in await beatLease($, root, branch, async () => false))) return null
+    if (await isOwnedElsewhere($, root, branch) || !samePaneRecord(paneRecord, await loadRecord($, root, branch))) return null
   }
   let isEnded = false
   const run = await patch($, id, one => {
@@ -1212,7 +1236,7 @@ export async function finish(
             : step,
       ),
     }
-  })
+  }, pane)
   if (!isEnded || run === null) return null
   stopTicker()
   isLive = false
