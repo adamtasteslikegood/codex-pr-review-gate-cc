@@ -4,7 +4,7 @@ import type { HttpInit, HttpResponse } from 'claude-code'
 
 import { newRecord } from '../hooks/lifecycle'
 import { fileIssues, isStoodDownBy } from '../hooks/round'
-import { claimLease, forgetLeases, forgetOptIns, recordKey, releaseLease, saveRecord, StaleRecord, updateRecord } from '../hooks/store'
+import { claimLease, forgetLeases, forgetOptIns, keptLease, recordKey, releaseLease, saveRecord, StaleRecord, updateRecord } from '../hooks/store'
 import type { Finding, LifecycleRecord } from '../types'
 import { PRINCIPALS } from './contract'
 import { bodyText, fakeRelay } from './relay-fake'
@@ -194,7 +194,7 @@ test('R117: targeted interactive resume waits for release, then claims the same 
   expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe(b.sessionId)
   expect(w.run).toBeUndefined()
   expect(linesOf(fake, PR_OBJECT)).toEqual([])
-  await releaseLease(b.$, ROOT_B, PR_BRANCH)
+  await releaseLease(b.$, ROOT_B, PR_BRANCH, await keptLease(b.$, ROOT_B, PR_BRANCH))
   expect((await say($, 'resume #7')).text).toContain('Lifecycle resumed')
   expect(w.run).toMatchObject({ root: ROOT_A, branch: PR_BRANCH, phase: 'collect' })
   expect(recordIn(a).lifecycleId).toBe(id)
@@ -327,9 +327,28 @@ for (const reason of ['waived', 'stale']) {
     expect(changed).toBe(true)
     expect(w.prompts).toHaveLength(sent)
     expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
-    expect(opsOf(seen).at(-1)).toBe('release#=200')
+    expect(opsOf(seen).at(-1)).toBe('releaseIf#=200')
   })
 }
+
+test('R119: queued resume cleanup cannot release a same-session replacement during its final heartbeat', async ($, on) => {
+  const { fake, a, w, after } = await stoppedPR($, on)
+  w.git.roster = JSON.stringify({ ...JSON.parse(SHARED), checks: [], waitCapMinutes: 1 })
+  await say($, 'resume #7')
+  await w.clock.advance(90_000)
+  const first = fake.objects.get(PR_OBJECT)?.lease?.token
+  expect(first).toBe(1)
+  after.fn = async one => {
+    if (w.run?.status !== 'passed' || one.op !== 'beat') return
+    after.fn = undefined
+    await claimLease(a.$, ROOT_A, PR_BRANCH, true)
+  }
+  await done($, turn(review('r1-review', 'PASS'), 'agent-1'))
+  await w.clock.advance(2000)
+  expect(after.fn).toBeUndefined()
+  expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe(2)
+  expect(await keptLease(a.$, ROOT_A, PR_BRANCH)).toMatchObject({ token: 2 })
+})
 
 for (const offline of [false, true]) {
   test(`R117: a shared continuation needs a confirmed heartbeat for its final prompt (offline: ${offline})`, async ($, on) => {
@@ -346,7 +365,7 @@ for (const offline of [false, true]) {
     await w.clock.advance(2000)
     expect(w.prompts).toHaveLength(offline ? 0 : 1)
     if (!offline) {
-      expect(opsOf(seen).slice(-2)).toEqual(['beat#=200', 'release#=200'])
+      expect(opsOf(seen).slice(-2)).toEqual(['beat#=200', 'releaseIf#=200'])
       expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
     }
   })
@@ -363,6 +382,21 @@ test('a controller taking the lease after the resume commit fences the first dis
   expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe(b.sessionId)
   expect(recordIn(a).postStatus).toBe('stopped')
   expect(w.run?.status).not.toBe('running')
+  expect([w.spawned, w.prompts]).toEqual([[], []])
+})
+
+test('R119: a cancelled targeted start releases only its own claim', async ($, on) => {
+  const { after, a, w, fake } = await stoppedPR($, on)
+  after.fn = async one => {
+    if (one.op !== 'commit' || one.by !== a.sessionId) return
+    after.fn = undefined
+    await claimLease(a.$, ROOT_A, PR_BRANCH, true)
+    w.git.branch = 'another'
+  }
+  expect((await say($, 'resume #7')).text).toContain('Not resumed')
+  expect(after.fn).toBeUndefined()
+  expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe(2)
+  expect(await keptLease(a.$, ROOT_A, PR_BRANCH)).toMatchObject({ token: 2 })
   expect([w.spawned, w.prompts]).toEqual([[], []])
 })
 
@@ -543,7 +577,7 @@ test('neither files a finding twice', { timeoutMs: 15_000 }, async (_$, on) => {
   expect(findingIn(a)?.followUp).toBe('#21')
   expect(filingOf(fake, rec)).toMatchObject({ state: 'done', result: { number: 21 } })
   // A's run ends and releases the lease; B claims it and runs its pass again, with no followUp in its record yet. It doesn't POST.
-  await releaseLease(a.$, ROOT_A, PR_BRANCH)
+  await releaseLease(a.$, ROOT_A, PR_BRANCH, await keptLease(a.$, ROOT_A, PR_BRANCH))
   expect(await claimLease(b.$, ROOT_B, PR_BRANCH, false)).toMatchObject({ mine: { holder: b.sessionId } })
   expect(findingIn(b)?.followUp).toBeUndefined()
   const from = seen.length
@@ -573,7 +607,7 @@ test('a stale startGate commit (409) is not retried and a second start recovers'
     isWritten = true
     expect(await claimLease(b.$, ROOT_B, BRANCH, true)).toMatchObject({ mine: { holder: b.sessionId } })
     await updateRecord(b.$, ROOT_B, BRANCH, grant('b'))
-    await releaseLease(b.$, ROOT_B, BRANCH)
+    await releaseLease(b.$, ROOT_B, BRANCH, await keptLease(b.$, ROOT_B, BRANCH))
   }
   const from = seen.length
   const reply = (await say($, 'start')).text

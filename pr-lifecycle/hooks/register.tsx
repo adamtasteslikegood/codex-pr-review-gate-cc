@@ -44,6 +44,7 @@ import {
   awaitsLate,
   badOptionsNote,
   boundary,
+  claimDriver,
   claimRecord,
   closeLifecycle,
   configFor,
@@ -296,11 +297,13 @@ const startGate = async ($: Engine, want: Start): Promise<string> => {
   const startEffort: Effort = defaultEffort({ tier: scope.tier, lane }, settings)
   const now = await $.clock.now()
   const allowance = allowanceFor(scope.tier, lane, settings.allowances)
+  let driver
   if (target && selection) {
     if (head !== target.head) return changed
     const again = await selectResume($, root, sessionCwd, config.bases, `#${target.pr}`)
     if (typeof again === 'string' || JSON.stringify(again) !== JSON.stringify(selection) || (await getRun($))?.status === 'running') return changed
-    if (!(await claimRecord($, root, branch, selection))) return `Not resumed: ${heldNoteOf() ?? 'another session runs this lifecycle'}. ${retry}`
+    driver = await claimDriver($, root, branch, selection)
+    if (!driver) return `Not resumed: ${heldNoteOf() ?? 'another session runs this lifecycle'}. ${retry}`
     if (!(await boundary($, target.isShared ? { root, branch, resumeTarget: target } : target))) return changed
   }
   // Read, rebuilt and written under the record's lock (R1-6): a waiver or grant given meanwhile is not overwritten. Only git and gh
@@ -377,7 +380,7 @@ const startGate = async ($: Engine, want: Start): Promise<string> => {
     throw error
   })
   if (made === 'changed' || (target && !made)) {
-    await releaseLease($, root, branch)
+    await releaseLease($, root, branch, driver?.lease)
     return changed
   }
   if (made === null) return 'Not started: another writer changed the shared lifecycle record meanwhile, and nothing was saved; run /pr-gate again.'
@@ -415,14 +418,14 @@ const startGate = async ($: Engine, want: Start): Promise<string> => {
     return `Gate passed without Codex: ${scope.why}.${note}`
   }
   if (target && (!(await boundary($, { root, branch, resumeTarget: target })) || (await getRun($))?.status === 'running')) {
-    await releaseLease($, root, branch)
+    await releaseLease($, root, branch, driver?.lease)
     return changed
   }
   try {
     await advance($, root, branch, target ?? (want.isHeldCall !== true))
   } catch (error) {
     if (!target || !(isKeptBy(error) || await isStoodDownBy($, target, error))) throw error
-    await releaseLease($, root, branch)
+    await releaseLease($, root, branch, driver?.lease)
     return changed
   }
   const run = note === '' ? await getRun($) : await patch($, (await getRun($))?.id ?? '', one => withScopeNote(one, note))
@@ -436,7 +439,7 @@ const startGate = async ($: Engine, want: Start): Promise<string> => {
   if (run === null || run.status !== 'running') {
     const after = (await loadRecord($, root, branch)) ?? rec
     if (target && (!matchesResume(target, after) || after.postStatus === 'stopped' || await isOwnedElsewhere($, root, branch))) {
-      await releaseLease($, root, branch)
+      await releaseLease($, root, branch, driver?.lease)
       return changed
     }
     const said = after.message === undefined ? '' : ` (${after.message})`

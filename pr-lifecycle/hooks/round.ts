@@ -133,6 +133,7 @@ import {
   forgetLeases,
   claimAgeMs,
   isHeldByOther,
+  keptLease,
   ledgerCall,
   liveRecords,
   LOG_CAP,
@@ -148,7 +149,7 @@ import {
   transact,
   updateRecord,
 } from './store'
-import type { LeaseHeld } from './store'
+import type { LeaseHeld, LeaseIdentity } from './store'
 // `.github/pr-gate.json` as the base has it (R67): in relay.ts, which reads `sharedStore` from it and must not import this file.
 import { baseFileOf, filingSecret, leaseSecret } from './relay'
 
@@ -460,24 +461,28 @@ export async function sessionIdOf($: Engine): Promise<string> {
  * holds it until when. A relay that refuses this checkout is false too: it stands down, never falls back.
  */
 export async function claimRecord($: Engine, root: string, branch: string, selection?: Selection): Promise<boolean> {
+  return !!(await claimDriver($, root, branch, selection))
+}
+
+export async function claimDriver($: Engine, root: string, branch: string, selection?: Selection): Promise<{ lease?: LeaseIdentity } | undefined> {
   heldNote = undefined
   const now = await $.clock.now()
   const id = await sessionIdOf($)
   const before = await ownerOf($, root, branch)
-  if (selection && (!matchesResume(selection.target, await loadRecord($, root, branch)) || before?.sessionId !== selection.driver)) return false
-  if (!isInteractive && isHeldByOther(before, id, now)) return false
+  if (selection && (!matchesResume(selection.target, await loadRecord($, root, branch)) || before?.sessionId !== selection.driver)) return undefined
+  if (!isInteractive && isHeldByOther(before, id, now)) return undefined
   const requireRelay = selection?.target.isShared === true
   const lease = await setOwner($, root, branch, { sessionId: id, beatAt: now }, { isTake: isInteractive && !requireRelay, requireRelay })
   if (requireRelay && ('down' in lease || 'local' in lease)) {
     heldNote = 'the relay could not confirm ownership'
-    return false
+    return undefined
   }
   if ('held' in lease || 'lost' in lease || 'refused' in lease || 'free' in lease) {
     const held = 'held' in lease ? lease.held : 'lost' in lease ? lease.held : undefined
     // A refused credential says so, as a stand-down on a refused commit does: never a bare "another session runs this lifecycle".
     heldNote = held !== undefined ? heldText(held) : 'refused' in lease ? new RelayRefused(lease.refused).message : undefined
     if (heldNote !== undefined) $.ui.status(`pr-gate: ${heldNote}`)
-    return false
+    return undefined
   }
   beatEvery = 'mine' in lease ? RELAY_BEAT_MS : BEAT_MS
   beatAt = now
@@ -485,7 +490,7 @@ export async function claimRecord($: Engine, root: string, branch: string, selec
     const line = `session ${id.slice(0, 8)} took the record over from ${before.sessionId.slice(0, 8)}`
     await logEvent($, root, branch, 'session', line, selection?.target.lifecycleId)
   }
-  return true
+  return 'mine' in lease ? { lease: lease.mine } : {}
 }
 
 /** Whether another session holds the record now: this one then sends its agent nothing and stands down. */
@@ -526,11 +531,12 @@ async function pauseResume($: Engine, run: RecordKey, problem: string): Promise<
   const message = `${problem}; check /pr-gate status #${target.pr}.`
   $.ui.status(`pr-gate: ${message}`)
   if (!run.id) return
+  const lease = await keptLease($, target.root, target.branch)
   const stopped = await patch($, run.id, one => ({ ...one, status: 'stopped', phase: 'done', message, pending: [] }))
   if (!stopped || !matchesResume(target, await loadRecord($, target.root, target.branch))) return
   if (!(await isOwnedElsewhere($, target.root, target.branch))) {
     await updateRecord($, target.root, target.branch, one => matchesResume(target, one) ? { ...one, postStatus: 'stopped', message } : one)
-    await releaseLease($, target.root, target.branch)
+    await releaseLease($, target.root, target.branch, lease)
   }
 }
 
@@ -652,6 +658,7 @@ export const resumeQueued = (target: ResumeTarget): boolean => queued.some(one =
 export type RecordKey = Pick<Run, 'root' | 'branch' | 'resumeTarget'> & Partial<Pick<Run, 'id' | 'headSha'>> & {
   closed?: 'MERGED' | 'CLOSED'
   archivedGeneration?: number
+  retainedLease?: LeaseIdentity
 }
 
 const sameRecord = (a: RecordKey, b: RecordKey): boolean => a.root === b.root && a.branch === b.branch
@@ -664,7 +671,7 @@ async function deliver($: Engine, key: RecordKey, text: string): Promise<void> {
     if (!(await boundary($, { root, branch, resumeTarget, closed, archivedGeneration }))) return
     await $.prompt.submit({ text }).catch(() => undefined)
   } finally {
-    if (resumeTarget?.isShared) await releaseLease($, root, branch)
+    if (resumeTarget?.isShared) await releaseLease($, root, branch, key.retainedLease)
   }
 }
 
@@ -1159,12 +1166,15 @@ async function requeueMidTurn($: Engine, run: Run, now: number): Promise<boolean
  * Ends the run in flight. It opens no pull request (the controller decides that); it writes
  * where the branch's next Codex effort starts onto the record. Returns the ended run, or null.
  */
-export async function finish($: Engine, id: string, status: RunStatus, message: string, hasTimedOut = false, willPrompt = false): Promise<Run | null> {
+export async function finish(
+  $: Engine, id: string, status: RunStatus, message: string, hasTimedOut = false, willPrompt = false,
+): Promise<(Run & { retainedLease?: LeaseIdentity }) | null> {
   const now = await $.clock.now()
   const isOpenable = status === 'passed' || status === 'exhausted' || status === 'waived'
   // A stop mid-round is an attempt: its effort and its findings are kept.
-  const before = status === 'stopped' ? await getRun($) : null
-  if (before !== null && before.id === id && before.status === 'running') await noteAttempt($, before, message)
+  const before = await getRun($)
+  const lease = before?.id === id ? await keptLease($, before.root, before.branch) : undefined
+  if (status === 'stopped' && before !== null && before.id === id && before.status === 'running') await noteAttempt($, before, message)
   let isEnded = false
   const run = await patch($, id, one => {
     isEnded = true
@@ -1210,12 +1220,12 @@ export async function finish($: Engine, id: string, status: RunStatus, message: 
     }
   }, { isPure: true })
   // The lease this run claimed or took goes back at its end (Task 8); a release that doesn't land is owed.
-  if (!willPrompt || !ended.resumeTarget?.isShared) await releaseLease($, ended.root, ended.branch)
+  if (!willPrompt || !ended.resumeTarget?.isShared) await releaseLease($, ended.root, ended.branch, lease)
   $.ui.status(undefined)
   $.ui.toast(`pr-gate ${status}: ${message}`.slice(0, 300))
   // A post-PR run that ends leaves a record with a PR and no run: the merge watcher reads its state from now on (spec §5.13.3).
   if (ended.lifecycle === 'post') startWatcher($, ended.root)
-  return ended
+  return willPrompt && ended.resumeTarget?.isShared ? { ...ended, retainedLease: lease } : ended
 }
 
 /**
@@ -1303,7 +1313,9 @@ export async function closeLifecycle(
   if (closing.has(key)) return `PR #${pr ?? '?'} from ${branch}: the gate is already closing its lifecycle`
   closing.add(key)
   try {
-    const driver = source?.resumeTarget && { root, branch, id: source.id, resumeTarget: source.resumeTarget, closed: state }
+    const driver = source?.resumeTarget && {
+      root, branch, id: source.id, resumeTarget: source.resumeTarget, closed: state, retainedLease: await keptLease($, root, branch),
+    }
     if (driver && !(await boundary($, driver))) return 'The selected lifecycle changed.'
     return await closeOnce($, root, branch, pr, state, isWatch, driver)
   } finally {
@@ -1517,7 +1529,7 @@ async function closeOnce(
   if (did && still.length > 0) {
     const notice = driver ? { ...driver, archivedGeneration: (rec?.generation ?? 0) + 1 } : { root, branch }
     await say($, notice, `pr-gate: PR #${pr ?? '?'} merged. ${still.join(' ')}`)
-  } else if (hasNotice && driver?.resumeTarget?.isShared) await releaseLease($, root, branch)
+  } else if (hasNotice && driver?.resumeTarget?.isShared) await releaseLease($, root, branch, driver.retainedLease)
   if (did && tracked.length > 0) {
     $.ui.toast(`pr-gate: PR #${pr ?? '?'} from ${branch} merged with security findings tracked in Jira, not settled: ${tracked.map(ticketLine).join('; ')}`.slice(0, 280))
   }
@@ -1605,7 +1617,8 @@ async function watchBeat($: Engine): Promise<void> {
             continue
           }
           // A claim the relay refuses (another session holds the lease, Task 8) closes nothing: that session does.
-          if (!(await claimRecord($, rec.root, rec.branch))) {
+          const driver = await claimDriver($, rec.root, rec.branch)
+          if (!driver) {
             isWaiting = true
             continue
           }
@@ -1613,7 +1626,7 @@ async function watchBeat($: Engine): Promise<void> {
             await holdingPrompts($, () => closeLifecycle($, rec.root, rec.branch, rec.pr, state, true))
           } finally {
             // The lease this beat claimed for the close is released (Task 8 review): no run beats it after.
-            await releaseLease($, rec.root, rec.branch)
+            await releaseLease($, rec.root, rec.branch, driver.lease)
           }
         } catch {
           // One record's failure is not the others': it is read again at its next beat.
@@ -2663,8 +2676,8 @@ async function failPost($: Engine, run: Run, why: string): Promise<void> {
   // A run stopped or waived meanwhile failed nothing: no attempt, no message (finding 29, R80).
   if (!(await isRunning($, run.id))) return
   await noteAttempt($, run, why)
-  await finish($, run.id, 'error', `Post-PR round ${run.round} stopped: ${why}.`, false, true)
-  await say($, run, `pr-gate: post-PR round ${run.round} on ${run.branch} stopped: ${why}.`)
+  const ended = await finish($, run.id, 'error', `Post-PR round ${run.round} stopped: ${why}.`, false, true)
+  await say($, ended ?? run, `pr-gate: post-PR round ${run.round} on ${run.branch} stopped: ${why}.`)
 }
 
 /**
@@ -3220,7 +3233,7 @@ async function postReport(
     handedOff = true
   } finally {
     if (!handedOff && key.resumeTarget?.isShared && !resumeQueued(key.resumeTarget) && (await getRun($))?.status !== 'running') {
-      await releaseLease($, key.root, key.branch)
+      await releaseLease($, key.root, key.branch, key.retainedLease)
     }
   }
 }
@@ -3233,9 +3246,9 @@ async function holdPost($: Engine, run: Run, why: string): Promise<void> {
   const what = isRebuttalOnly ? `check the rebuttal of ${ids} again` : `check ${ids} again`
   const nextStep = `run /pr-gate resume to have Codex ${what}, or fix ${ids} and push`
   await noteAttempt($, run, why)
-  await finish($, run.id, 'blocked', `${why}. Next: ${nextStep}`, false, true)
+  const ended = await finish($, run.id, 'blocked', `${why}. Next: ${nextStep}`, false, true)
   const saved = await updateRecord($, run.root, run.branch, one => ({ ...one, postStatus: 'blocked', message: why }), { isPure: true })
-  await postReport($, run, saved, (rec, standing) => heldPrompt(rec, why, nextStep, standing))
+  await postReport($, ended ?? run, saved, (rec, standing) => heldPrompt(rec, why, nextStep, standing))
 }
 
 /**
@@ -3763,7 +3776,7 @@ export const hasSecurityBlocker = (rec: LifecycleRecord): boolean => [...unresol
  */
 export async function advance($: Engine, root: string, branch: string, isResume: boolean | ResumeTarget = false, pass = 0, prior?: Run): Promise<void> {
   const target = typeof isResume === 'object' ? isResume : undefined
-  const key = { root, branch, resumeTarget: target }
+  const key = { root, branch, resumeTarget: target, retainedLease: target?.isShared ? await keptLease($, root, branch) : undefined }
   let rec = await loadRecord($, root, branch)
   if (rec === undefined || (target && !matchesResume(target, rec))) return
   if (prior && !continues(await getRun($), prior)) return

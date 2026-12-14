@@ -172,11 +172,14 @@ test('a service token is sent as CF-Access-Client-Id and -Secret, a person token
     const $ = engineOf(w, fetch, env)
     const relay = await relayOf($, '/repo', 'dev')
     expect(relay).toEqual({ url: URL_, aud: 'aud-tag', headers: { 'CF-Access-Client-Id': 'codex-service.access', 'CF-Access-Client-Secret': 'codex-secret' } })
-    expect(await relayCall($, relay as Relay, keyPath('owner/repo', '#7'), { op: 'claim', holder: 'h', secret: 's'.repeat(40) })).toMatchObject({
+    const claim = await relayCall($, relay as Relay, keyPath('owner/repo', '#7'), { op: 'claim', holder: 'h', secret: 's'.repeat(40) })
+    expect(claim).toMatchObject({
       status: 200,
       json: { lease: { principal: PRINCIPALS.CODEX } },
     })
-    await relayCall($, relay as Relay, keyPath('owner/repo', '#7'), { op: 'release', secret: 's'.repeat(40) })
+    if (!('json' in claim)) throw new Error('missing lease')
+    const { token } = claim.json.lease as { token: number }
+    expect(await relayCall($, relay as Relay, keyPath('owner/repo', '#7'), { op: 'releaseIf', holder: 'h', token, secret: 's'.repeat(40) })).toMatchObject({ status: 200 })
   }
   const $ = engineOf(w, fetch, { PR_GATE_RELAY_TOKEN: 'adam-token', PR_GATE_RELAY_URL: URL_ })
   const relay = (await relayOf($, '/repo', 'dev')) as Relay
