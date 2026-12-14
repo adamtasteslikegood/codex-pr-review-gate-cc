@@ -139,6 +139,7 @@ import {
   loadRecord,
   logEvent,
   ownerOf,
+  readLease,
   recordKey,
   RelayMoved,
   RelayRefused,
@@ -654,11 +655,14 @@ export type RecordKey = Pick<Run, 'root' | 'branch' | 'resumeTarget'> & Partial<
   closed?: 'MERGED' | 'CLOSED'
   archivedGeneration?: number
   paneRecord?: LifecycleRecord
+  paneLease?: number
 }
 
 const sameRecord = (a: RecordKey, b: RecordKey): boolean => a.root === b.root && a.branch === b.branch
 
-export type PaneTarget = { record: LifecycleRecord; slug: string; key: string; accepted?: boolean; attemptSaved?: boolean; release?: () => void }
+export type PaneTarget = {
+  record: LifecycleRecord; slug: string; key: string; accepted?: boolean; attemptSaved?: boolean; release?: () => void; lease?: number
+}
 
 let runWrites = Promise.resolve()
 
@@ -721,14 +725,20 @@ export async function paneConfirmation($: Engine, pane: PaneTarget, written: Lif
 /** Submits a prompt unless another session took its record meanwhile; this one then stands down instead (#13). */
 async function deliver($: Engine, key: RecordKey, text: string): Promise<void> {
   const { root, branch, resumeTarget, closed, archivedGeneration, paneRecord } = key
-  if (paneRecord && !samePaneRecord(paneRecord, await loadRecord($, root, branch))) return
   if (resumeTarget && (await getRun($))?.status === 'running') return
   try {
+    if (paneRecord && !samePaneRecord(paneRecord, await loadRecord($, root, branch))) return
     if (!(await boundary($, { root, branch, resumeTarget, closed, archivedGeneration, paneRecord }))) return
     if (paneRecord && !samePaneRecord(paneRecord, await loadRecord($, root, branch))) return
     await $.prompt.submit({ text }).catch(() => undefined)
   } finally {
-    if (resumeTarget?.isShared) await releaseLease($, root, branch)
+    if (resumeTarget?.isShared) {
+      if (!paneRecord) await releaseLease($, root, branch)
+      else if ((await getRun($))?.status !== 'running') {
+        const held = await readLease($, root, branch)
+        if ('mine' in held && held.mine.token === key.paneLease) await releaseLease($, root, branch)
+      }
+    }
   }
 }
 
@@ -1244,7 +1254,11 @@ export async function finish(
   if (paneRecord) {
     if (status === 'stopped' && !pane?.attemptSaved) return null
     const { root, branch } = paneRecord
-    if (paneRecord.relayRev !== undefined && !('mine' in await beatLease($, root, branch, async () => false))) return null
+    if (pane && paneRecord.relayRev !== undefined) {
+      const lease = await beatLease($, root, branch, async () => false)
+      if (!('mine' in lease)) return null
+      pane.lease = lease.mine.token
+    }
     if (await isOwnedElsewhere($, root, branch) || !samePaneRecord(paneRecord, await loadRecord($, root, branch))) return null
   }
   let isEnded = false

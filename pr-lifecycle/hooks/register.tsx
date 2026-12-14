@@ -1279,7 +1279,8 @@ const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTa
       pane.accepted = true
     }
     if (isPerson(origin)) {
-      await tellAgent($, { ...run, paneRecord: pane?.record }, 'stopped the gate', 'stop waiting on it. Opening and merging stay held; /pr-gate resume continues it.')
+      const key = { ...run, paneRecord: pane?.record, paneLease: pane?.lease }
+      await tellAgent($, key, 'stopped the gate', 'stop waiting on it. Opening and merging stay held; /pr-gate resume continues it.')
     }
     return `/${COMMAND} stopped. The record stays: /${COMMAND} resume continues it. Opening and merging stay held.`
   }
@@ -1577,7 +1578,7 @@ const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTa
   const isSuperseded = after !== undefined && pr !== undefined && !(await isStillCurrent($, after))
   if (isSuperseded && resumeTarget?.isShared) await releaseLease($, root, branch)
   if (!isSuperseded) {
-    const key = { root, branch, paneRecord: pane?.record, resumeTarget }
+    const key = { root, branch, paneRecord: pane?.record, paneLease: pane?.lease, resumeTarget }
     await tellAgent($, key, `waived post-PR review of ${pr === undefined ? branch : `PR #${pr.number}`} at ${at.slice(0, 7)}: ${reason}`,
       standing === undefined
         ? 'the waiver is recorded, but GitHub did not return this pull request, so what else holds the merge is unknown. ' +
