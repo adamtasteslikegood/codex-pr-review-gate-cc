@@ -557,6 +557,62 @@ test('R120: a relay answer in flight when the mirror is replaced cannot authoriz
   expect(w.opened).toEqual([])
 })
 
+test('R120: confirmation reads the relay after entering the local decision lock, not before waiting on it', async ($, on) => {
+  const { w, fake } = await lostPost(on, true)
+  const remote = fake.objects.get(PR_OBJECT)?.record as LifecycleRecord
+  w.gh.onChecks = () => {
+    w.beforeRead = async key => {
+      if (key !== KEY) return
+      w.beforeRead = undefined
+      expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 2, record: { ...remote, findings: security } })).toBe(200)
+    }
+  }
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  expect(w.opened).toEqual([])
+})
+
+test('R120: an Access refusal suspends even a prior receipt until a fresh relay confirmation', async ($, on) => {
+  const { w, fake, env } = await mergeWorld(on, { waivers: [post] })
+  env.PR_GATE_RELAY_TOKEN = 'refused'
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  env.PR_GATE_RELAY_TOKEN = 'adam-token'
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = false
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command, merge.command])
+})
+
+test('R120: a newer unwaived review hold supersedes local readiness, but an independently ready head still passes', async ($, on) => {
+  const { w, fake } = await lostPost(on, false, { phase: 'ready' })
+  const remote = fake.objects.get(PR_OBJECT)?.record as LifecycleRecord
+  const findings = security.map(one => ({ ...one, isSecurity: false }))
+  expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 1, record: { ...remote, findings } })).toBe(200)
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = false
+  expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 2, record: remote })).toBe(200)
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command])
+})
+
+test('R120: a superseded receipt cannot return offline after a different pending waiver was checked', async ($, on) => {
+  const { w, engine, fake, mirror } = await mergeWorld(on, { waivers: [post] })
+  const remote = fake.objects.get(PR_OBJECT)?.record as LifecycleRecord
+  fake.down = true
+  await updateRecord(engine, '/repo', 'feat/x', rec => ({ ...rec, waivers: [{ ...post, reason: 'second' }] }))
+  fake.down = false
+  expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 1, record: { ...remote, waivers: [] } })).toBe(200)
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = true
+  w.store.set(KEY, { ...mirror(), waivers: [post] })
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  expect(w.opened).toEqual([])
+})
+
 test('R120: an unrelated log entry during confirmation does not revoke the exact post waiver', async ($, on) => {
   const { w, after, mirror } = await lostPost(on, true)
   after.fn = async one => {
