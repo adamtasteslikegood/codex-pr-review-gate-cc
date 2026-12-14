@@ -385,6 +385,21 @@ test('a controller taking the lease after the resume commit fences the first dis
   expect([w.spawned, w.prompts]).toEqual([[], []])
 })
 
+test('R119: the first checkout check refusing after a targeted claim releases it without starting a run', async ($, on) => {
+  const { after, a, w, fake, seen } = await stoppedPR($, on)
+  after.fn = async one => {
+    if (one.op !== 'claim' || one.by !== a.sessionId) return
+    after.fn = undefined
+    w.git.branch = 'another'
+  }
+  expect((await say($, 'resume #7')).text).toContain('Not resumed')
+  expect(after.fn).toBeUndefined()
+  expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
+  expect(opsOf(seen).slice(-2)).toEqual(['claim#=200', 'releaseIf#=200'])
+  expect(w.run).toBeUndefined()
+  expect([w.spawned, w.prompts]).toEqual([[], []])
+})
+
 test('R119: a cancelled targeted start releases only its own claim', async ($, on) => {
   const { after, a, w, fake } = await stoppedPR($, on)
   after.fn = async one => {

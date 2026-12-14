@@ -1488,14 +1488,16 @@ async function releaseAt(
 }
 
 export async function releaseLease($: Engine, root: string, branch: string, expected: LeaseIdentity | undefined): Promise<void> {
-  if (!expected || !validToken(expected.token) || expected.holder !== await $.session.id() || expected.until <= await $.clock.now()) return
+  if (!expected || !validToken(expected.token) || expected.holder !== await $.session.id()) return
+  const now = await $.clock.now()
   const key = keptKey(expected.holder, root, branch)
   const kept = leases.get(key)
   if (!kept || kept.url !== expected.url || kept.path !== expected.path || kept.token !== expected.token || kept.holder !== expected.holder) return
+  if (kept.until <= now) return
   leases.delete(key)
   const at = await leaseAt($, root, branch)
   if (!at || 'local' in at || at.relay.url !== expected.url || at.path !== expected.path) return
-  await releaseAt($, root, branch, at, expected, await leaseSecret($))
+  await releaseAt($, root, branch, at, { ...expected, until: kept.until }, await leaseSecret($))
 }
 
 // ------------------------------------------------------------------- log

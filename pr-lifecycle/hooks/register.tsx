@@ -304,7 +304,10 @@ const startGate = async ($: Engine, want: Start): Promise<string> => {
     if (typeof again === 'string' || JSON.stringify(again) !== JSON.stringify(selection) || (await getRun($))?.status === 'running') return changed
     driver = await claimDriver($, root, branch, selection)
     if (!driver) return `Not resumed: ${heldNoteOf() ?? 'another session runs this lifecycle'}. ${retry}`
-    if (!(await boundary($, target.isShared ? { root, branch, resumeTarget: target } : target))) return changed
+    if (!(await boundary($, target.isShared ? { root, branch, resumeTarget: target } : target))) {
+      await releaseLease($, root, branch, driver.lease)
+      return changed
+    }
   }
   // Read, rebuilt and written under the record's lock (R1-6): a waiver or grant given meanwhile is not overwritten. Only git and gh
   // run inside it; the controller runs after.

@@ -485,6 +485,27 @@ for (const timing of ['before cleanup', 'in flight', 'before replay']) {
   })
 }
 
+for (const retry of [false, true]) {
+  test(`R119: cleanup of the same token uses its renewed expiry (retry: ${retry})`, async (_$, on) => {
+    const { w, fake } = relayed(on)
+    const $ = engineOf(w, fake, w.store, 'session-1')
+    await saveRecord($, seed())
+    const first = await claimLease($, '/repo', 'feat/x', false)
+    if (!('mine' in first)) throw new Error('no first lease')
+    await w.clock.advance(90_000)
+    expect(await beatLease($, '/repo', 'feat/x')).toMatchObject({ mine: { token: first.mine.token, until: first.mine.until + 90_000 } })
+    await w.clock.advance(31_000)
+    fake.down = retry
+    await releaseLease($, '/repo', 'feat/x', first.mine)
+    if (retry) {
+      fake.down = false
+      expect(w.store.get(`${KEY}:relay-owed`)).toMatchObject([{ until: first.mine.until + 90_000, body: { op: 'releaseIf', token: first.mine.token } }])
+      await updateRecord($, '/repo', 'feat/x', grant('retry'))
+    }
+    expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+  })
+}
+
 test('R119: unqualified retries are discarded and an older relay never gets an unconditional fallback', async (_$, on) => {
   const { w, fake } = relayed(on)
   const $ = engineOf(w, fake, w.store, 'session-1')
