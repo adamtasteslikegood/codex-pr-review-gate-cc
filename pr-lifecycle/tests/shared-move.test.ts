@@ -682,6 +682,28 @@ test('a fresh start from the PR key over an unfinished move meets the relay\'s 4
   expect(recordAt(fake, PR_OBJECT).lifecycleId).toBe(old)
 })
 
+for (const retry of [false, true]) {
+  test(`R119: a claim following a tombstone releases the PR before the mirror catches up (retry: ${retry})`, async (_t, on) => {
+    const { fake, w, $ } = setup(on)
+    await saveRecord($, seed())
+    await codexMoves(fake, PR)
+    const claim = await claimLease($, '/repo', 'feat/x', false)
+    if (!('mine' in claim)) throw new Error('no PR lease')
+    expect(claim.mine).toMatchObject({ path: PR_PATH, holder: w.sessionId, token: 2 })
+    expect(local(w).relayKey).toBe('@feat/x')
+    fake.down = retry
+    await releaseLease($, '/repo', 'feat/x', claim.mine)
+    expect(local(w).relayKey).toBe('@feat/x')
+    if (retry) {
+      fake.down = false
+      expect(w.store.get(`${KEY}:relay-owed`)).toMatchObject([{ path: PR_PATH, body: { op: 'releaseIf', token: 2, holder: w.sessionId } }])
+      await updateRecord($, '/repo', 'feat/x', grant('retry'))
+    }
+    expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
+    expect(await keptLease($, '/repo', 'feat/x')).toBeUndefined()
+  })
+}
+
 test('R119: the same token on the PR after a move is not the branch lease', async (_t, on) => {
   const { fake, $ } = setup(on)
   await saveRecord($, seed())

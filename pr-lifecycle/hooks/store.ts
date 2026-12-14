@@ -1479,7 +1479,7 @@ export async function readLease($: Engine, root: string, branch: string): Promis
 }
 
 async function releaseAt(
-  $: Engine, root: string, branch: string, at: Shared, lease: LeaseHeld, secret: string | undefined,
+  $: Engine, root: string, branch: string, at: Pick<Shared, 'relay' | 'path'>, lease: LeaseHeld, secret: string | undefined,
 ): Promise<void> {
   if (!secret || !validToken(lease.token)) return
   const body = { op: 'releaseIf', holder: lease.holder, token: lease.token, secret }
@@ -1496,8 +1496,8 @@ export async function releaseLease($: Engine, root: string, branch: string, expe
   if (kept.until <= now) return
   leases.delete(key)
   const at = await leaseAt($, root, branch)
-  if (!at || 'local' in at || at.relay.url !== expected.url || at.path !== expected.path) return
-  await releaseAt($, root, branch, at, { ...expected, until: kept.until }, await leaseSecret($))
+  if (!at || 'local' in at || at.relay.url !== expected.url) return
+  await releaseAt($, root, branch, { relay: at.relay, path: expected.path }, { ...expected, until: kept.until }, await leaseSecret($))
 }
 
 // ------------------------------------------------------------------- log
