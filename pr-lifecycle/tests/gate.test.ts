@@ -9,7 +9,7 @@ import type { LifecycleRecord } from '../types'
 
 const recordOf = (w: World): LifecycleRecord => w.stored('lifecycle:/repo:feat/x') as LifecycleRecord
 
-function worktrees($: Parameters<TestBody>[0], on: Parameters<typeof world>[0]) {
+function worktrees($: Parameters<TestBody>[0], on: Parameters<typeof world>[0], stopped = true) {
   const w = world(on)
   const a: LifecycleRecord = {
     ...newRecord({ root: '/a', branch: 'feature/a', base: 'main', head: 'H1', tier: 'standard', tierWhy: 'x', lane: 'full', allowance: 2, at: 1 }),
@@ -24,8 +24,134 @@ function worktrees($: Parameters<TestBody>[0], on: Parameters<typeof world>[0]) 
   put(b)
   put(a)
   Object.assign(w.git, { origin: 'https://github.com/Example/App.git', toplevel: b.root, branch: b.branch, head: b.head, worktrees: ['/b', '/a'], commands: [] })
-  on('state.get', RUN, () => ({ value: { value: { root: a.root, branch: a.branch, headSha: a.head, status: 'stopped', round: 2 } } } as never))
+  if (stopped) on('state.get', RUN, () => ({ value: { value: { root: a.root, branch: a.branch, headSha: a.head, status: 'stopped', round: 2 } } } as never))
   return { a, b, put, read: inspect($, w), w }
+}
+
+function resumeWorld($: Parameters<TestBody>[0], on: Parameters<typeof world>[0]) {
+  const { a, b, put, w } = worktrees($, on, false)
+  a.rounds = [roundOf({ evidence: [{ source: 'github', reviewer: 'bot', head: 'previous', isComplete: true }] })]
+  a.findings = [{
+    id: 'R1-1', round: 1, source: 'codex-review', reviewer: 'codex', severity: 'P2', status: 'verified-fixed',
+    title: 'prior finding', history: [], headSeen: 'previous', fileAttempt: 2,
+  }]
+  a.processed = ['seen']
+  put(a)
+  w.git.checkouts = { '/a': a, '/b': b }
+  Object.assign(w.gh, { hasPr: true, repo: a.slug, pr: a.pr, base: a.base, headRef: a.branch, prHead: a.head })
+  const enter = async (rec: LifecycleRecord, isInteractive = true) => {
+    w.clearState()
+    w.sessionId = `session-${rec.root}`
+    Object.assign(w.git, { toplevel: rec.root, branch: rec.branch, head: rec.head })
+    await $.session.start({ cwd: rec.root, surface: 'terminal', isInteractive } as never)
+    w.git.paths = []
+  }
+  const resume = async (args = 'resume #41') => {
+    const reply = await $.command.run({ command: 'pr-gate', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 120 } })
+    return String((reply as { text: string }).text)
+  }
+  return { a, b, put, w, enter, resume }
+}
+
+test('resume #41 hands B off without writes, then a session in A continues L1 once with its one remaining round', async ($, on) => {
+  const { a, b, w, enter, resume } = resumeWorld($, on)
+  await enter(b)
+  const before = JSON.stringify([...w.store])
+  const text = await resume()
+  expect(text).toContain('example/app #41')
+  expect(text).toContain('feature/a')
+  expect(text).toContain('H1')
+  expect(text).toContain('session in /a')
+  expect(text).toContain('/pr-gate resume #41')
+  expect(text).not.toContain('private details')
+  await w.clock.advance(2000)
+  expect(JSON.stringify([...w.store])).toBe(before)
+  expect([w.git.fetches, w.prompts, w.spawned, w.written]).toEqual([[], [], [], []])
+  expect(w.git.paths?.filter(line => !/git (remote get-url|rev-parse|worktree list|show refs|--no-optional-locks status)|gh pr view 41 /.test(line))).toEqual([])
+  await enter(a)
+  const reply = await resume()
+  expect(reply).toContain('Lifecycle resumed for feature/a')
+  expect(reply).toContain('1 of 2 review rounds left')
+  expect(w.run).toMatchObject({ root: '/a', cwd: '/a', branch: a.branch, headSha: a.head, round: 2, phase: 'collect', status: 'running' })
+  const seen = w.stored(recordKey(a.root, a.branch)) as LifecycleRecord
+  expect(seen).toMatchObject({ lifecycleId: 'L1', rounds: a.rounds, allowance: 2, processed: a.processed, findings: a.findings })
+  expect(seen.log?.filter(line => line.kind === 'person').map(line => line.text)).toEqual([`/pr-gate resume #41 → ${reply.replace(/^\/pr-gate: /, '')}`])
+  const started = JSON.stringify([...w.store])
+  expect(await resume()).toContain('already running')
+  expect(JSON.stringify([...w.store])).toBe(started)
+  expect(w.git.paths?.filter(line => !line.startsWith('/a:') && !line.startsWith('/b: git remote get-url'))).toEqual([])
+  expect(w.stored(recordKey(b.root, b.branch))).toEqual(b)
+})
+
+test('an invisible, ambiguous, missing or malformed resume target never resumes B or becomes a base', async ($, on) => {
+  const { a, b, w, put, enter, resume } = resumeWorld($, on)
+  await enter(b)
+  w.store.delete(recordKey(a.root, a.branch))
+  const before = JSON.stringify([...w.store])
+  expect(await resume()).toContain('not visible here')
+  for (const args of ['resume #0', 'resume #bad', 'resume #41 main', 'resume --branch feature/a', 'resume #9007199254740993']) {
+    expect(await resume(args)).toContain('Usage:')
+  }
+  expect(JSON.stringify([...w.store])).toBe(before)
+  put(a)
+  put({ ...a, root: '/copy', lifecycleId: 'L3' })
+  expect(await resume()).toContain('ambiguous')
+  expect([w.git.fetches, w.spawned, w.prompts]).toEqual([[], [], []])
+  expect(w.run).toBeUndefined()
+})
+
+test('resume dev still supplies the pre-PR base', async ($, on) => {
+  const { b, put, enter, resume, w } = resumeWorld($, on)
+  put({ ...b, phase: 'pre', pr: undefined })
+  w.gh.hasPr = false
+  await enter(b)
+  await resume('resume dev')
+  expect(w.git.fetches[0]).toContain('origin dev')
+  expect(w.stored(recordKey(b.root, b.branch))).toMatchObject({ base: 'dev', lifecycleId: 'L2' })
+})
+
+test('resume checks the session root, actual head repo, PR, base, branch, origin, SHA and clean checkout before claiming', async ($, on) => {
+  const { a, b, w, enter, resume } = resumeWorld($, on)
+  await enter(b)
+  Object.assign(w.git, { toplevel: a.root, branch: a.branch, head: a.head })
+  expect(await resume()).toContain('session in /a')
+  await enter(a)
+  const before = JSON.stringify([...w.store])
+  const bad = async (git: Partial<World['git']>, gh: Partial<World['gh']>) => {
+    const clean = { git: { ...w.git }, gh: { ...w.gh } }
+    Object.assign(w.git, git)
+    Object.assign(w.gh, gh)
+    expect(await resume()).toContain('Not resumed')
+    Object.assign(w.git, clean.git)
+    Object.assign(w.gh, clean.gh)
+  }
+  for (const git of [{ dirty: '?? work' }, { branch: 'HEAD' }, { head: 'other' }, { branch: b.branch },
+    { origin: 'git@gitlab.com:example/app' }, { pushOrigin: 'git@github.com:other/app' }]) await bad(git, {})
+  for (const gh of [{ repo: 'other/app' }, { forkOwner: 'other' }, { prHead: 'new' }, { base: 'dev' }, { headRef: b.branch },
+    { state: 'MERGED' }, { pr: 42 }, { hasPr: false }, { isBroken: true }]) await bad({}, gh)
+  expect(JSON.stringify([...w.store])).toBe(before)
+  expect([w.git.fetches, w.spawned, w.prompts]).toEqual([[], [], []])
+})
+
+for (const race of ['push', 'detached', 'reset', 'gone', 'taken'] as const) {
+  test(`resume #41 refuses a target ${race} during scope without starting, logging to its successor or falling back`, async ($, on) => {
+    const { a, b, put, w, enter, resume } = resumeWorld($, on)
+    await enter(a)
+    const key = recordKey(a.root, a.branch)
+    w.git.onFetch = () => {
+      if (race === 'push') w.gh.prHead = 'new'
+      if (race === 'detached') w.git.branch = 'HEAD'
+      if (race === 'reset') put({ ...a, lifecycleId: 'replaced' })
+      if (race === 'gone') w.store.delete(key)
+      if (race === 'taken') w.store.set(`${key}:owner`, { sessionId: 'new-driver', beatAt: 1000 })
+    }
+    expect(await resume()).toContain('Not resumed')
+    await w.clock.advance(2000)
+    expect(w.run?.status).not.toBe('running')
+    expect([w.spawned, w.prompts]).toEqual([[], []])
+    expect(w.stored(key)).toEqual(race === 'gone' ? undefined : race === 'reset' ? { ...a, lifecycleId: 'replaced' } : a)
+    expect(w.stored(recordKey(b.root, b.branch))).toEqual(b)
+  })
 }
 
 test('status lists both worktrees in order, marking the checkout, not the stopped run', async ($, on) => {
