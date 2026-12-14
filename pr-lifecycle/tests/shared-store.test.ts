@@ -4,7 +4,7 @@ import type { HttpInit, HttpResponse } from 'claude-code'
 
 import { isLinked, isLinkOwed, isReverifyOwed, mergeHolds, newRecord, verificationOwed } from '../hooks/lifecycle'
 import { RELAY_TIMEOUT_MS } from '../hooks/relay'
-import { forgetOptIns, HELD_PLACEHOLDER, loadRecord, OPT_IN_TTL_MS, recordKey, redact, RelayRefused, restore, saveRecord, StaleRecord, transact, updateRecord, upsertRecord } from '../hooks/store'
+import { forgetOptIns, HELD_PLACEHOLDER, inspectRecords, loadRecord, OPT_IN_TTL_MS, recordKey, redact, RelayRefused, restore, saveRecord, StaleRecord, transact, updateRecord, upsertRecord } from '../hooks/store'
 import type { Finding, LifecycleRecord, LogEntry } from '../types'
 import { PRINCIPALS } from './contract'
 import { bodyText, fakeRelay, HEADERS_OF } from './relay-fake'
@@ -118,6 +118,47 @@ test('a missing pin keeps targeted inspection local without contacting a relay, 
   expect(await read('log #42')).toContain('not visible here')
   expect(fake.calls).toEqual([])
 })
+
+for (const selector of [undefined, '#99']) {
+  test(`one discovery deadline bounds slow object reads for ${selector ?? 'the list'}`, async (_t, on) => {
+    const { w, fake, $ } = setup(on)
+    await saveRecord($, seed({ lifecycleId: 'verified' }))
+    w.store.clear()
+    w.store.set(recordKey('/repo', 'here'), seed({ branch: 'here', lifecycleId: 'local' }))
+    const entries = fake.index.get(SLUG)!
+    for (let i = 0; i < 12; i++) {
+      const branch = `slow/${i}`
+      entries.set(`@${branch}`, { key: `@${branch}`, branch, phase: 'pre', rev: 1, updatedAt: 1, lifecycleId: branch })
+    }
+    let reads = 0
+    let started = () => {}
+    const first = new Promise<void>(resolve => { started = resolve })
+    const engine = engineOf(w, async (url, init) => {
+      if (url.includes('/branch/slow')) {
+        reads++
+        fake.delayNext(3_000)
+        started()
+      }
+      return fake.fetch(url, init)
+    })
+    const before = JSON.stringify([...w.store])
+    const pending = inspectRecords(engine, '/repo', ['dev'], selector)
+    await first
+    await w.clock.advance(3_000)
+    await w.clock.advance(2_000)
+    const late = (w.clock as unknown as MockClock).sleep(1).then(() => 'late' as const)
+    const result = Promise.race([pending, late])
+    await w.clock.advance(1)
+    const found = await result
+    expect(found).not.toBe('late')
+    if (found === 'late') return
+    expect(found.visibility).toContain('partial')
+    expect(found.matches.map(one => one.record.lifecycleId)).toEqual(selector === undefined ? ['verified', 'local'] : [])
+    await w.clock.advance(10_000)
+    expect(reads).toBe(2)
+    expect(JSON.stringify([...w.store])).toBe(before)
+  })
+}
 
 test('the relay archive of the selected PR is available to a checkout with no mirror', async ($, on) => {
   const { w, $: engine } = setup(on)

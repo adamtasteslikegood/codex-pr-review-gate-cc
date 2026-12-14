@@ -9,7 +9,7 @@ import type { EngineInterface } from 'claude-code'
 
 import { slugOf } from './core'
 import { newLifecycleId } from './lifecycle'
-import { keyPath, leaseSecret, NO_CREDENTIAL, NOT_PINNED, relayAt, relayCall, sharedStoreOf } from './relay'
+import { keyPath, leaseSecret, NO_CREDENTIAL, NOT_PINNED, relayAt, relayCall, RELAY_TIMEOUT_MS, sharedStoreOf } from './relay'
 import type { Relay, RelayAnswer, SharedStore } from './relay'
 import type { Finding, LifecycleRecord, LogEntry } from '../types'
 
@@ -153,6 +153,7 @@ async function relayRecords($: Engine, root: string, locals: LifecycleRecord[], 
 
 export type Inspection = { record: LifecycleRecord; source: 'local' | 'mirror' | 'relay' | 'moving' | 'relay archive'; checkout?: string }
 type Visibility = 'local only' | 'relay index may lag' | 'exact relay key' | 'relay unavailable' | 'relay refused' | 'repository unknown' | 'ambiguous repository'
+  | 'partial: relay discovery timed out'
 type Discovery = { slug?: string; visibility: Visibility; matches: Inspection[] }
 
 const selectorOf = (rec: LifecycleRecord): string => rec.pr === undefined ? `@${rec.branch}` : `#${rec.pr}`
@@ -204,9 +205,20 @@ export async function inspectRecords($: Engine, root: string, bases: readonly st
   const checked = new Set<string>()
   if (shared !== undefined && slug !== undefined) {
     visibility = selector === undefined ? 'relay index may lag' : 'exact relay key'
+    let expire: () => void = () => undefined
+    const deadline = new Promise<void>(resolve => { expire = resolve })
+    let expired = false
+    const timer = $.clock.after(RELAY_TIMEOUT_MS, () => {
+      expired = true
+      visibility = 'partial: relay discovery timed out'
+      expire()
+    })
     const request = async (key: string, op: 'list' | 'read' | 'archives') => {
+      if (expired) return undefined
       const path = op === 'list' ? `/v1/${slug}` : keyPath(slug, key)
-      const answer = await relayCall($, shared.relay, path, op === 'read' ? { op, logSince: Number.MAX_SAFE_INTEGER } : { op })
+      const body = op === 'read' ? { op, logSince: Number.MAX_SAFE_INTEGER } : { op }
+      const answer = await Promise.race([relayCall($, shared.relay, path, body), deadline])
+      if (answer === undefined) return undefined
       if ('refused' in answer) visibility = 'relay refused'
       else if ('down' in answer || answer.status !== 200) visibility = 'relay unavailable'
       else return answer.json
@@ -246,6 +258,7 @@ export async function inspectRecords($: Engine, root: string, bases: readonly st
         for (const entry of list.entries) if (typeof entry?.key === 'string') keys.add(entry.key)
       } else if (list !== undefined) visibility = 'relay unavailable'
       for (const key of keys) {
+        if (expired) break
         if (key.startsWith('@') || (selector === undefined && /^#[1-9]\d*$/.test(key))) await read(key)
       }
     }
@@ -257,6 +270,7 @@ export async function inspectRecords($: Engine, root: string, bases: readonly st
         }
       } else if (saved !== undefined) visibility = 'relay unavailable'
     }
+    timer.cancel()
   }
   for (const one of live) {
     if (one.relayRev === undefined) add(one, 'local')
