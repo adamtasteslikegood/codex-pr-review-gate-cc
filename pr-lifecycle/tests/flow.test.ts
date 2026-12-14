@@ -1708,6 +1708,25 @@ test('waive post does not apply to a fresh lifecycle started during the PR read'
   expect(post.text).not.toContain('waived post-PR review')
 })
 
+test('waive post still accepts non-security feedback in late triage after ready', async ($, on) => {
+  const w = world(on)
+  w.git.roster = '{"reviewers":[],"trusted":["claude[bot]"],"checks":[]}'
+  await toReady($, w)
+  w.gh.comments = [inline(21, '**P1** the counter is incorrect', w.gh.prHead)]
+  await say($, 'resume')
+  expect((await runOf(w)).phase).toBe('triage')
+  expect((await say($, 'waive post reviewed by hand')).text).toContain('waived post-PR review')
+  expect((await runOf(w)).status).toBe('waived')
+})
+
+test('waive post refuses a different PR on the same branch even with no run in flight', async ($, on) => {
+  const w = world(on)
+  await toReady($, w)
+  w.gh.pr = 2
+  expect((await say($, 'waive post reviewed by hand')).text).toContain('No post waiver was recorded.')
+  expect((await recordOf(w)).waivers).toEqual([])
+})
+
 test('a deferred security P1 is released only by a waiver naming it, not by waive post', async ($, on) => {
   const w = world(on)
   await toAwaiting($, w, '**P1** SQL injection', { isSecurity: true })

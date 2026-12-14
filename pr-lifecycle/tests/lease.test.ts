@@ -381,6 +381,20 @@ test('a stop inside the fix prompt\'s boundary: the run is read again after it, 
   expectOnlyTheStop(w, prompts)
 })
 
+test('waive post checks a stale mirror against the shared record before taking the lease', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen } = relayed(on)
+  await toPostOutbox($, w)
+  w.clearState()
+  w.sessionId = 'second'
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  const rec = w.stored(KEY) as LifecycleRecord
+  w.store.set(KEY, { ...rec, relayRev: 0, findings: [] })
+  const from = seen.length
+  expect((await say($, 'waive post reviewed by hand')).text).toContain('/pr-gate waive G2-1 <reason>')
+  expect(seen.slice(from).some(one => one.op === 'take')).toBe(false)
+  expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe('session-1')
+})
+
 test('a headless second session never takes a live lease; an interactive one by the same principal does', { timeoutMs: 15_000 }, async ($, on) => {
   const { w, fake, seen } = relayed(on)
   await $.tool.call(createPr)
