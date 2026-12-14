@@ -96,6 +96,122 @@ test('a fresh session in A dispatches the resumed second review in A only', asyn
   expect(w.stored(recordKey(b.root, b.branch))).toEqual(b)
 })
 
+async function resumeToTriage($: Parameters<TestBody>[0], on: Parameters<typeof world>[0]) {
+  const fixture = resumeWorld($, on)
+  const { a, w, enter, resume } = fixture
+  w.git.roster = '{"reviewers":["claude[bot]"],"checks":[]}'
+  w.gh.reviews = [{ id: 5, user: { login: 'claude[bot]' }, state: 'COMMENTED', body: '', commit_id: a.head, submitted_at: '1970-01-01T00:00:15Z' }]
+  w.gh.comments = [{
+    id: 11, user: { login: 'claude[bot]' }, body: '**P2** close the file', path: 'src/app.ts', line: 3, commit_id: a.head, created_at: '1970-01-01T00:00:15Z',
+  }]
+  await enter(a)
+  await resume()
+  await w.clock.advance(30_000)
+  expect(w.prompts.at(-1)).toContain('G2-1')
+  return fixture
+}
+
+const fixedInA = () => turn(`ok\n${TRAILER}\n${JSON.stringify({
+  step: 'r2-triage', dispositions: [{ id: 'G2-1', action: 'fixed', severity: 'P2', replyId: '991' }],
+})}`)
+
+for (const moved of [false, true]) {
+  test(`automatic advancement keeps L1 pinned after a verified fix (another push: ${moved})`, async ($, on) => {
+    const { a, w } = await resumeToTriage($, on)
+    const original = await runOf(w)
+    w.git.head = 'H3'
+    w.gh.prHead = 'H3'
+    await done($, fixedInA())
+    expect((await runOf(w)).phase).toBe('verify')
+    if (moved) w.gh.prHead = 'H4'
+    const verdict = { step: 'r2-verify', verdicts: [{ id: 'G2-1', holds: true }] }
+    await done($, turn(`v\n${TRAILER}\n${JSON.stringify(verdict)}`, `agent-${w.spawned.length}`))
+    const current = await runOf(w)
+    if (moved) {
+      expect(current.status).not.toBe('running')
+      expect(w.git.head).toBe('H3')
+      expect((w.stored(recordKey(a.root, a.branch)) as LifecycleRecord).postStatus).toBe('stopped')
+    } else {
+      expect(current).toMatchObject({ id: original.id, phase: 'collect', round: 3, resumeTarget: { root: a.root, pr: 41, lifecycleId: 'L1', head: 'H3' } })
+    }
+  })
+}
+
+test('a late triage answer never processes feedback in a replacement with the same generation', async ($, on) => {
+  const { a, w, put } = await resumeToTriage($, on)
+  const replacement = { ...a, lifecycleId: 'new', pr: 53 }
+  put(replacement)
+  await done($, fixedInA())
+  expect(w.stored(recordKey(a.root, a.branch))).toEqual(replacement)
+  expect(w.run?.status).not.toBe('running')
+  expect(w.spawned).toEqual([])
+})
+
+test('an explicit same-head answer carries its target into the review of the verified fix', async ($, on) => {
+  const { a, w, put, enter, resume } = resumeWorld($, on)
+  put({
+    ...a, postStatus: 'blocked', rounds: [roundOf({ phase: 'post', kind: 'baseline', startHead: a.head, endHead: a.head })],
+    findings: a.findings.map(one => ({ ...one, status: 'open' })),
+  })
+  await enter(a)
+  await resume()
+  await w.clock.advance(2000)
+  expect(w.run).toMatchObject({ isAnswer: true, phase: 'triage', resumeTarget: { lifecycleId: 'L1' } })
+  w.git.head = 'H3'
+  w.gh.prHead = 'H3'
+  const dispositions = [{ id: 'R1-1', action: 'fixed', note: 'fixed' }]
+  await done($, turn(`ok\n${TRAILER}\n${JSON.stringify({ step: 'r1-triage', dispositions })}`))
+  const verdict = { step: 'r1-verify', verdicts: [{ id: 'R1-1', holds: true }] }
+  await done($, turn(`v\n${TRAILER}\n${JSON.stringify(verdict)}`, `agent-${w.spawned.length}`))
+  expect(w.run).toMatchObject({ phase: 'collect', round: 2, resumeTarget: { root: a.root, pr: 41, lifecycleId: 'L1', head: 'H3' } })
+  expect((w.stored(recordKey(a.root, a.branch)) as LifecycleRecord).rounds).toHaveLength(1)
+})
+
+for (const change of ['push', 'replacement']) {
+  test(`targeted filing stops after a ${change} between creating the label and posting the issue`, async ($, on) => {
+    const { a, w, put } = await resumeToTriage($, on)
+    const dispositions = [{ id: 'G2-1', action: 'deferred', severity: 'P2', note: 'requires a new API', replyId: '991' }]
+    await done($, turn(`ok\n${TRAILER}\n${JSON.stringify({ step: 'r2-triage', dispositions })}`))
+    const replacement = { ...a, lifecycleId: 'replaced' }
+    w.gh.onLabelCreate = () => {
+      if (change === 'push') w.gh.prHead = 'H4'
+      else put(replacement)
+    }
+    const verdict = { step: 'r2-verify', verdicts: [{ id: 'G2-1', holds: true }] }
+    await done($, turn(`v\n${TRAILER}\n${JSON.stringify(verdict)}`, `agent-${w.spawned.length}`))
+    expect(w.gh.labelled).toHaveLength(1)
+    expect(w.gh.filed).toEqual([])
+    if (change === 'replacement') expect(w.stored(recordKey(a.root, a.branch))).toEqual(replacement)
+  })
+}
+
+test('a late disposition between the controller read and installation is not overwritten by the targeted run', async ($, on) => {
+  const { a, w, put, enter, resume } = resumeWorld($, on)
+  await enter(a)
+  const key = recordKey(a.root, a.branch)
+  let ownedReads = 0
+  w.gh.onPrView = () => {
+    if (!w.store.has(`${key}:owner`) || ++ownedReads !== 2) return
+    put({ ...a, findings: a.findings.map(f => ({ ...f, status: 'reported-fixed' })) })
+  }
+  await resume()
+  expect(ownedReads).toBeGreaterThanOrEqual(2)
+  expect((w.stored(key) as LifecycleRecord).findings[0]?.status).toBe('reported-fixed')
+  expect(w.run?.status).not.toBe('running')
+})
+
+for (const state of ['MERGED', 'CLOSED']) {
+  test(`a targeted poll still closes the same PR when GitHub reports ${state}`, async ($, on) => {
+    const { a, w, enter, resume } = resumeWorld($, on)
+    await enter(a, false)
+    await resume()
+    w.gh.state = state
+    await w.clock.advance(30_000)
+    expect(w.stored(recordKey(a.root, a.branch))).toMatchObject({ phase: 'archived' })
+    expect(w.run?.status).not.toBe('running')
+  })
+}
+
 test('a push after selection and before the first poll cannot fast-forward A or launch a different review', async ($, on) => {
   const { a, w, enter, resume } = resumeWorld($, on)
   await enter(a)

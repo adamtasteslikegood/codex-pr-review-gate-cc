@@ -17,7 +17,7 @@ async function gitRead($: Engine, cwd: string | undefined, args: string[]): Prom
   return read.exitCode === 0 && !read.isStdoutTruncated ? read.stdout.replace(/\r?\n$/, '') : undefined
 }
 
-export async function checkoutProblem($: Engine, target: ResumeTarget, here = true): Promise<string | undefined> {
+export async function checkoutProblem($: Engine, target: ResumeTarget, here = true, state: 'OPEN' | 'MERGED' | 'CLOSED' = 'OPEN'): Promise<string | undefined> {
   const { root, branch, base, head, slug, pr } = target
   try {
     if (here && await gitRead($, undefined, ['rev-parse', '--show-toplevel']) !== root) return 'the session is in another checkout'
@@ -30,8 +30,8 @@ export async function checkoutProblem($: Engine, target: ResumeTarget, here = tr
     const view = await $.process.run(['gh', 'pr', 'view', String(pr), '--json', fields], { cwd: root, timeoutMs: 30_000 })
     if (view.exitCode !== 0 || view.isStdoutTruncated) return 'GitHub could not confirm the PR'
     const read = JSON.parse(view.stdout)
-    if (read.number !== pr || read.url?.toLowerCase() !== `https://github.com/${slug}/pull/${pr}` || read.state !== 'OPEN') {
-      return 'GitHub did not return this open PR'
+    if (read.number !== pr || read.url?.toLowerCase() !== `https://github.com/${slug}/pull/${pr}` || read.state !== state) {
+      return `GitHub did not confirm this PR as ${state}`
     }
     const repo = `${read.headRepositoryOwner?.login}/${read.headRepository?.name}`.toLowerCase()
     if (read.isCrossRepository !== false || repo !== slug) return `the PR head repository (${repo}) cannot be verified as ${slug}`
