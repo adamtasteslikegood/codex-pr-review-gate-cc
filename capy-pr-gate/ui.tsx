@@ -52,12 +52,13 @@ function directory(projectId: string, threads: unknown[], pulls: unknown[]) {
       return
     }
     const sha = typeof value.headSha === 'string' && /^[a-f0-9]{40}$/i.test(value.headSha) ? value.headSha.toLowerCase() : undefined
+    const head = branch(value.head)
     const key = `${repo}#${number}`
     const row: Row = groups.get(key) ?? { repo, pull: { number, url }, threads: [], ambiguous: false }
     if (row.pull) {
-      if (sha && row.pull.sha && row.pull.sha !== sha) row.ambiguous = true
+      if ((sha && row.pull.sha && row.pull.sha !== sha) || (head && row.pull.head && row.pull.head !== head)) row.ambiguous = true
       row.pull.sha ??= sha
-      row.pull.head ??= branch(value.head)
+      row.pull.head ??= head
     }
     if (!row.threads.some(t => t.id === id)) row.threads.push(entry.thread)
     groups.set(key, row)
@@ -100,6 +101,29 @@ async function loadProject(id: string) {
   const list = items(threads)
   if (!list) throw new Error('Threads unavailable')
   return { id, ...directory(id, list, pulls ?? []), pullsUnavailable: !pulls, at: new Date().toISOString() }
+}
+
+function paneData(projectId: string, thread: Fields, pulls: unknown[]) {
+  return {
+    ...directory(projectId, [{ ...thread, archived: false }], pulls),
+    repo: repository(thread.repo),
+    ref: branch(thread.branch),
+  }
+}
+
+async function loadThread(id: string, projectId: string) {
+  const [thread, pulls] = await Promise.all([capy.api.threads.get({ id }), listPulls()])
+  if (!fields(thread) || thread.id !== id || thread.projectId !== projectId) throw new Error('Thread unavailable')
+  const data = paneData(projectId, thread, pulls ?? [])
+  return { id, projectId, data, pullsUnavailable: !pulls, at: new Date().toISOString() }
+}
+
+function observed(at: string, stale: boolean) {
+  return (
+    <Text size="sm" tone={stale ? 'warning' : 'muted'}>
+      {`${stale ? 'Stale · refresh failed' : 'Partial visibility'} · Capy metadata as of ${at.slice(0, 19).replace('T', ' ')} UTC`}
+    </Text>
+  )
 }
 
 function pageOf<T>(all: T[], index: number, size: number, change: (next: number) => void) {
@@ -171,9 +195,7 @@ function Board() {
         <Text>These are Capy links, not gate results. Open a thread’s PR gate pane for inspection steps.</Text>
       </Stack>
       <Stack gap={6}>
-        <Text size="sm" tone={query.error ? 'warning' : 'muted'}>
-          {`${query.error ? 'Stale · refresh failed' : 'Partial visibility'} · Capy metadata as of ${data.at.slice(0, 16).replace('T', ' ')} UTC`}
-        </Text>
+        {observed(data.at, !!query.error)}
         <Text tone="muted" size="sm">Only returned, unarchived threads in this project. A missing link does not mean the gate hasn’t started.</Text>
         {(data.pullsUnavailable || data.partial) && <Text tone="warning" size="sm">Some thread or PR links are unavailable.</Text>}
         <Stack direction="row" gap={8} wrap>
@@ -226,11 +248,7 @@ function Pane() {
   const [index, setIndex] = useState(0)
   const id = thread?.id
   const projectId = thread?.projectId
-  const query = useQuery([id, projectId], async () => {
-    if (!id || !projectId) return null
-    const pulls = await listPulls()
-    return { id, projectId, pulls: pulls?.filter(p => fields(p) && p.threadId === id && p.projectId === projectId) }
-  })
+  const query = useQuery([id, projectId], () => id && projectId ? loadThread(id, projectId) : Promise.resolve(null), { refreshEvery: 60_000 })
   if (!thread || !id || !projectId) return <Text>Thread unavailable. Open a project thread to inspect its links.</Text>
   if (exampleId === id) return (
     <Stack padding={12} gap={12}>
@@ -242,15 +260,15 @@ function Pane() {
       <Button variant="secondary" onPress={() => showExample(null)}>Back to thread</Button>
     </Stack>
   )
-  const pulls = query.data?.id === id && query.data.projectId === projectId ? query.data.pulls : undefined
-  const data = directory(projectId, [{ ...thread, archived: false }], pulls ?? [])
+  const latest: Awaited<ReturnType<typeof loadThread>> | null = query.data?.id === id && query.data.projectId === projectId ? query.data : null
+  const data = latest?.data ?? paneData(projectId, { ...thread }, [])
   const page = pageOf(data.rows.filter(row => row.pull), index, 4, setIndex)
-  const ref = branch(thread.branch)
+  const { repo, ref } = data
   return (
     <Stack padding={12} gap={12}>
       <Stack gap={6}>
         <Text weight="semibold">{data.rows[0]?.threads[0].code}</Text>
-        <Text size="sm" mono>{[repository(thread.repo) ?? 'Unmapped', ref].filter(Boolean).join(' · ')}</Text>
+        <Text size="sm" mono>{[repo ?? 'Unmapped', ref].filter(Boolean).join(' · ')}</Text>
         <Badge tone="warning">Gate unavailable</Badge>
         <Text>Capy has no verified gate record for this thread. Phase and last review time are unknown.</Text>
       </Stack>
@@ -258,11 +276,13 @@ function Pane() {
       <Divider />
       <Heading level={3}>Inspect in Claude Code</Heading>
       <Text size="sm">Run the status command in the matching repository, then compare the head. The gate may only see local records.</Text>
+      {latest ? observed(latest.at, !!query.error) : <Text size="sm" tone="muted">{query.error ? 'Refresh failed · Head unverified' : 'Checking head…'}</Text>}
+      <Button variant="secondary" onPress={() => query.refresh()}>{query.refreshing ? 'Refreshing…' : 'Refresh'}</Button>
       {data.pulls > 1 && <Text tone="warning">Multiple PRs · Inspect each separately.</Text>}
       {page.slice.map(row => <Card key={row.pull?.url}>{target(row, true)}</Card>)}
       {page.controls}
-      {!data.pulls && <Text mono>{ref && repository(thread.repo) ? `/pr-gate status --branch ${ref}` : '/pr-gate status'}</Text>}
-      {(data.partial || !pulls) && <Text tone="muted" size="sm">Partial visibility · Only available thread links are shown.</Text>}
+      {!data.pulls && <Text mono>{ref && repo ? `/pr-gate status --branch ${ref}` : '/pr-gate status'}</Text>}
+      {(data.partial || latest?.pullsUnavailable) && <Text tone="muted" size="sm">Some thread or PR links are unavailable.</Text>}
       <Button variant="ghost" onPress={() => showExample(id)}>Show examples</Button>
     </Stack>
   )

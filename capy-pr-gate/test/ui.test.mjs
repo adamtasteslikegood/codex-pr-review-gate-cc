@@ -26,7 +26,13 @@ function mount(context = {}) {
   let fetcher
   let query = { loading: true }
   const api = {
-    threads: { list: async () => context.threads },
+    threads: {
+      list: async () => context.threads,
+      get: async ({ id }) => {
+        assert.equal(id, context.thread.id)
+        return context.latestThread ?? context.thread
+      },
+    },
     pulls: { list: async () => context.pulls ?? [] },
   }
   const sdk = {
@@ -41,7 +47,7 @@ function mount(context = {}) {
     },
     useQuery: (_, load) => {
       fetcher = load
-      return { ...query, refresh: () => {} }
+      return { ...query, refresh: reload }
     },
   }
   const jsx = (type, props, ...children) => {
@@ -61,17 +67,20 @@ function mount(context = {}) {
   }
   const nodes = node => typeof node === 'object' ? [node, ...node.children.flatMap(nodes)] : [node]
   const text = node => nodes(node).map(child => typeof child === 'object' ? child.title : child).filter(x => x != null).join(' ')
+  async function reload() {
+    try { query = { data: await fetcher() } }
+    catch (error) { query = { ...query, loading: false, error } }
+  }
   return {
     plugin, opened, render, nodes, text,
     press(label) {
       const button = nodes(render()).find(n => n.type === 'Button' && text(n) === label)
       assert.ok(button, `Missing button: ${label}`)
-      button.onPress()
+      return button.onPress()
     },
     async refresh() {
       render()
-      try { query = { data: await fetcher() } }
-      catch (error) { query = { error } }
+      await reload()
       return text(render())
     },
     failRefresh() { query = { ...query, error: new Error('private diagnostic') } },
@@ -219,4 +228,33 @@ test('a large number of threads for one PR is paged without duplicating its row'
   assert.doesNotMatch(text, /DEMO-5/)
   ui.press('Next')
   assert.match(ui.text(ui.render()), /DEMO-5/)
+})
+
+test('partial observations with different branch names never compose a head in either order', async () => {
+  const first = { ...pull(42), head: 'old-branch' }
+  const second = { ...pull(42), head: 'new-branch', headSha: 'a'.repeat(40) }
+  for (const pulls of [[first, second], [second, first]]) {
+    const ui = mount({ project, threads: [thread(1, { pulls })] })
+    const text = await ui.refresh()
+    assert.match(text, /Ambiguous head/)
+    assert.doesNotMatch(text, /old-branch|new-branch|aaaaaa/)
+  }
+})
+
+test('open pane re-reads embedded heads, dates observations and flags a failed refresh', async () => {
+  const current = letter => thread(1, { pulls: [{ ...pull(42), headSha: letter.repeat(40) }] })
+  const context = { slot: 'thread.pane', thread: current('a') }
+  const ui = mount(context)
+  const before = await ui.refresh()
+  assert.match(before, /aaaaaaaaaaaa/)
+  assert.match(before, /Capy metadata as of .+ UTC/)
+  context.latestThread = current('b')
+  await ui.press('Refresh')
+  const after = ui.text(ui.render())
+  assert.match(after, /bbbbbbbbbbbb/)
+  assert.doesNotMatch(after, /aaaaaaaaaaaa|Ambiguous head/)
+  context.latestThread = thread(2, { projectId: 'other', pulls: [pull(23)] })
+  await ui.press('Refresh')
+  assert.match(ui.text(ui.render()), /Stale/)
+  assert.doesNotMatch(ui.text(ui.render()), /#23|DEMO-2/)
 })

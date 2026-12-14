@@ -21,8 +21,8 @@ plugins to be enabled for the organization.
 Counts are of distinct returned thread IDs and GitHub repository/PR pairs,
 **never lifecycles**. There is no workspace-wide gate total, or Captain
 grouping: the UI SDK does not document Captain identity. Display pages split
-the returned results, not the server's entire inventory. The page refreshes
-Capy metadata every minute while visible and on request. Its UTC timestamp
+the returned results, not the server's entire inventory. Both views refresh
+Capy metadata every minute while visible and on request. The UTC timestamp
 is when the client read that metadata, not when a review ran.
 
 | Label | Meaning |
@@ -30,15 +30,15 @@ is when the client read that metadata, not when a review ran.
 | Gate unavailable, `—` | No verified gate source. Unknown is not zero, passed, blocked or not started. |
 | Partial visibility | The SDK may return only a subset. Links may also be missing or inaccessible. |
 | Unmapped | The thread lacks a supported repository identifier. |
-| Ambiguous head | The same PR has conflicting head SHAs. Neither is shown as current. |
+| Ambiguous head | The same PR has conflicting head branches or SHAs. Neither is shown as current. |
 | Threads unavailable / Stale | The metadata read failed / an earlier read exists but refresh failed. |
 | Not started | Example only. Would require explicit confirmation, not an empty list. |
 
 ## What the plugin reads
 
 The manifest references only `ui.tsx`. It declares Capy `projects`, `threads`
-and `pulls` reads. It uses `useProject()`, `useThread()` and the two list
-methods. A pull must be embedded in that thread or explicitly reference
+and `pulls` reads. It uses `useProject()`, `useThread()`, `threads.get` and
+the two list methods. A pull must be embedded in that thread or explicitly reference
 the same project and thread. Conflicting IDs and nonmatching GitHub URLs
 are rejected. Neither branch names nor equal PR numbers across repositories
 join records. The UI uses thread codes rather than titles and does not render
