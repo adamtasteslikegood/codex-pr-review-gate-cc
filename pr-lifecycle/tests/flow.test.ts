@@ -1622,6 +1622,61 @@ test('allow adds rounds but settles no deferral: the record stays awaiting, and 
   expect(w.prompts.at(-1)).toContain('Their options:')
 })
 
+const toParallelPost = async ($: Parameters<TestBody>[0], w: World) => {
+  w.git.numstat = '10\t2\tsrc/auth/login.ts'
+  w.git.roster = '{"checks":[],"waitCapMinutes":1}'
+  w.gh.hasPr = true
+  await say($, 'start dev')
+  await w.clock.advance(90_000)
+  expect(w.run?.pending.map(one => one.role)).toEqual(['review', 'challenge'])
+}
+
+for (const timing of ['before the command', 'during the PR read']) {
+  test(`waive post waits for classification of an answer received ${timing} (R118)`, async ($, on) => {
+    const w = world(on)
+    await toParallelPost($, w)
+    const complete = async () => {
+      w.gh.onPrView = undefined
+      await done($, turn(review('r1-review', 'FAIL', [{ ...P1, title: 'Synthetic security finding' }]), 'agent-1'))
+    }
+    if (timing === 'before the command') await complete()
+    else w.gh.onPrView = complete
+    const prompts = w.prompts.length
+    const post = await say($, 'waive post reviewed by hand')
+    expect(post.text).toContain('classified')
+    expect(post.text).toContain('retry')
+    expect(w.run?.pending[0]?.answer).toContain('r1-review')
+    expect(w.run?.findings).toEqual([])
+    expect((await recordOf(w)).waivers).toEqual([])
+    await w.clock.advance(1000)
+    expect(w.prompts).toHaveLength(prompts)
+    await done($, turn(review('r1-challenge', 'PASS'), 'agent-2'))
+    expect((await say($, 'waive post reviewed by hand')).text).toContain('/pr-gate waive R1-1 <reason>')
+    expect((await recordOf(w)).waivers).toEqual([])
+  })
+}
+
+test('waive post and a reviewer answer cannot split the record write from the run transition (R118)', async ($, on) => {
+  const w = world(on)
+  await toParallelPost($, w)
+  let answering: Promise<unknown> | undefined
+  let buffered = false
+  w.beforeRead = async key => {
+    if (key !== OWNER || (await recordOf(w)).waivers.length === 0) return
+    w.beforeRead = undefined
+    answering = done($, turn(review('r1-review', 'PASS'), 'agent-1'))
+    await w.clock.advance(1000)
+    buffered = w.run?.pending[0]?.answer !== undefined
+  }
+  const post = await say($, 'waive post reviewed by hand')
+  expect(answering).not.toBeUndefined()
+  await answering
+  expect(buffered).toBe(false)
+  expect(post.text).toContain('waived post-PR review')
+  expect(w.run?.status).toBe('waived')
+  expect((await recordOf(w)).waivers).toHaveLength(1)
+})
+
 test('waive post refuses a hold still in live triage without ending the review or prompting the agent', async ($, on) => {
   const w = world(on)
   await toTriage($, w)

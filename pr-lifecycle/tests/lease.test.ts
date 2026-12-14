@@ -381,6 +381,51 @@ test('a stop inside the fix prompt\'s boundary: the run is read again after it, 
   expectOnlyTheStop(w, prompts)
 })
 
+test('waive post waits for the shared driver even when it changes after preflight (R118)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen, after } = relayed(on)
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'PASS')))
+  await $.tool.call(createPr)
+  const from = seen.length
+  const prompts = w.prompts.length
+  let taken = 0
+  after.fn = async one => {
+    if (one.op !== 'read' || taken !== 0) return
+    taken = await asAdam(fake, PR_PATH, { op: 'take', holder: 'session-2', secret: SECRET_2 })
+  }
+  const post = await say($, 'waive post reviewed by hand')
+  expect(taken).toBe(200)
+  expect(post.text).toContain('retry')
+  expect(seen.slice(from).filter(one => ['claim', 'take', 'commit', 'release'].includes(one.op)).map(one => `${one.op} ${one.status}`)).toEqual(['claim 423'])
+  expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe('session-2')
+  expect((w.stored(KEY) as LifecycleRecord).waivers).toEqual([])
+  expect(w.run?.status).toBe('running')
+  await w.clock.advance(1000)
+  expect(w.prompts).toHaveLength(prompts)
+})
+
+test('waive post leaves a renewed shared lease intact on late refusal (R118)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen, after } = relayed(on)
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'PASS')))
+  await $.tool.call(createPr)
+  const token = fake.objects.get(PR_OBJECT)?.lease?.token
+  const from = seen.length
+  let saved = 0
+  after.fn = async one => {
+    if (one.op !== 'read' || saved !== 0) return
+    const obj = fake.objects.get(PR_OBJECT)
+    const record = { ...obj?.record as LifecycleRecord, lifecycleId: 'replaced' }
+    saved = await asAdam(fake, PR_PATH, { op: 'commit', rev: obj?.rev, record, secret: secretOf(w) })
+  }
+  const post = await say($, 'waive post reviewed by hand')
+  expect(saved).toBe(200)
+  expect(post.text).toContain('No post waiver was recorded.')
+  expect(seen.slice(from).filter(one => ['claim', 'take', 'commit', 'release'].includes(one.op)).map(one => one.op)).toEqual(['claim'])
+  expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe(token)
+  expect((w.stored(KEY) as LifecycleRecord).waivers).toEqual([])
+})
+
 test('waive post checks a stale mirror against the shared record before taking the lease', { timeoutMs: 15_000 }, async ($, on) => {
   const { w, fake, seen } = relayed(on)
   await toPostOutbox($, w)
