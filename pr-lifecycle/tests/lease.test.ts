@@ -557,6 +557,29 @@ test('R120: a relay answer in flight when the mirror is replaced cannot authoriz
   expect(w.opened).toEqual([])
 })
 
+test('R120: an unrelated log entry during confirmation does not revoke the exact post waiver', async ($, on) => {
+  const { w, after, mirror } = await lostPost(on, true)
+  after.fn = async one => {
+    if (one.op === 'read') w.store.set(KEY, { ...mirror(), log: [{ at: 43, kind: 'session', text: 'another session started' }] })
+  }
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command])
+})
+
+test('R120: a shared post cannot cross PRs, borrow an older revision, or use a relay from another origin', async ($, on) => {
+  const { w, mirror } = await lostPost(on, true)
+  const pending = mirror()
+  w.gh.pr = 2
+  expect((await $.tool.call({ tool: 'Bash', command: 'gh pr merge 2' })).deny).toContain('confirm')
+  w.gh.pr = 1
+  w.store.set(KEY, { ...pending, relayRev: 3 })
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  w.store.set(KEY, pending)
+  w.git.origin = 'https://github.com/other/repo.git'
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  expect(w.opened).toEqual([])
+})
+
 test('R120: a waiver already acknowledged for this lifecycle still works with an unrelated pending grant offline', async ($, on) => {
   const { w, engine, fake, mirror } = await mergeWorld(on, { waivers: [post] })
   fake.down = true
@@ -578,6 +601,44 @@ test('R120: a pending post cannot set aside optional CI on the independent ready
   expect((await $.tool.call(merge)).deny).toContain('optional')
   w.gh.checks = []
   expect((await $.tool.call(merge)).deny).toBeUndefined()
+})
+
+test('R120: an acknowledged post superseded on the relay during CI stays superseded on an offline retry', async ($, on) => {
+  const { w, fake, mirror, engine } = await mergeWorld(on, { waivers: [post] })
+  fake.down = true
+  await updateRecord(engine, '/repo', 'feat/x', grant('unrelated'))
+  fake.down = false
+  w.gh.onChecks = async () => {
+    w.gh.onChecks = undefined
+    expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 1, record: { ...mirror(), lifecycleId: 'replacement' } })).toBe(200)
+  }
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  expect(w.opened).toEqual([])
+  expect(mirror().grants[0]?.reason).toBe('unrelated')
+})
+
+test('R120: a ready mirror cannot override a security hold on the relay, even after a lost reply', async ($, on) => {
+  const { w, fake } = await lostPost(on, true, { phase: 'ready' })
+  const remote = fake.objects.get(PR_OBJECT)?.record as LifecycleRecord
+  expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 2, record: { ...remote, findings: security } })).toBe(200)
+  expect((await $.tool.call(merge)).deny).toBeDefined()
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toBeDefined()
+  expect(w.opened).toEqual([])
+})
+
+test('R120: an acknowledged waiver with a redacted reason still matches its revision after an unrelated grant', async ($, on) => {
+  const waiver = { ...post, reason: 'reviewed R1-1 separately' }
+  const findings = security.map(one => ({ ...one, status: 'verified-fixed' as const }))
+  const { w, engine, fake } = await mergeWorld(on, { findings, waivers: [waiver] })
+  expect((fake.objects.get(PR_OBJECT)?.record as LifecycleRecord).waivers[0]?.reason).not.toBe(waiver.reason)
+  fake.down = true
+  await updateRecord(engine, '/repo', 'feat/x', grant('unrelated'))
+  fake.down = false
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command])
 })
 
 test('R120: confirming a post never releases a required check, a security hold or a different head', async ($, on) => {
