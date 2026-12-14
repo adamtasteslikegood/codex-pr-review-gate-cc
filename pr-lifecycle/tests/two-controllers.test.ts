@@ -151,6 +151,63 @@ const recordIn = (c: Checkout, branch = PR_BRANCH): LifecycleRecord => c.store.g
 const findingIn = (c: Checkout): Finding | undefined => recordIn(c).findings.find(one => one.id === HELD.id)
 const filingOf = (fake: FakeRelay, rec: LifecycleRecord) => fake.objects.get(PR_OBJECT)?.filings[`${rec.lifecycleId ?? ''}:${HELD.id}:1`]
 
+async function stoppedPR($: Dispatch, on: Parameters<typeof world>[0], interactive = true) {
+  const two = twoWorlds(on)
+  const { w, a, b } = two
+  await saveRecord(a.$, { ...seed(ROOT_A, PR_BRANCH), phase: 'post', postStatus: 'stopped', pr: PR, slug: SLUG })
+  mirror(a, b, PR_BRANCH)
+  w.git.branch = PR_BRANCH
+  Object.assign(w.gh, { hasPr: true, pr: PR, headRef: PR_BRANCH })
+  await $.session.start({ cwd: ROOT_A, surface: 'terminal', isInteractive: interactive } as never)
+  two.seen.length = 0
+  return two
+}
+
+test('a targeted resume never claims from an offline mirror or uses a mirror of another lifecycle', async ($, on) => {
+  const { fake, seen, a, b, w } = await stoppedPR($, on)
+  const before = JSON.stringify([...a.store])
+  fake.down = true
+  expect((await say($, 'resume #7')).text).toContain('relay unavailable')
+  fake.down = false
+  await updateRecord(b.$, ROOT_B, PR_BRANCH, rec => ({ ...rec, lifecycleId: 'new-id' }))
+  expect((await say($, 'resume #7')).text).toContain('Not resumed')
+  expect(JSON.stringify([...a.store])).toBe(before)
+  expect(by(seen, a.sessionId).filter(one => !['read', 'list'].includes(one.op))).toEqual([])
+  expect([w.git.fetches, w.spawned, w.prompts]).toEqual([[], [], []])
+})
+
+test('targeted resume respects a headless session’s live lease restriction', async ($, on) => {
+  const { seen, a, b, w } = await stoppedPR($, on, false)
+  await claimLease(b.$, ROOT_B, PR_BRANCH, true)
+  expect((await say($, 'resume #7')).text).toContain('another session')
+  expect(by(seen, a.sessionId).filter(one => !['read', 'list'].includes(one.op))).toEqual([])
+  expect(w.run).toBeUndefined()
+})
+
+test('targeted interactive takeover resumes the same relay object and logs exactly once', async ($, on) => {
+  const { fake, seen, a, b, w } = await stoppedPR($, on)
+  const id = recordIn(a).lifecycleId
+  await claimLease(b.$, ROOT_B, PR_BRANCH, true)
+  expect((await say($, 'resume #7')).text).toContain('Lifecycle resumed')
+  expect(w.run).toMatchObject({ root: ROOT_A, branch: PR_BRANCH, phase: 'collect' })
+  expect(recordIn(a).lifecycleId).toBe(id)
+  expect(by(seen, a.sessionId).filter(one => one.op === 'take')).toHaveLength(1)
+  expect(linesOf(fake, PR_OBJECT).filter(line => line.text.includes('resume #7'))).toHaveLength(1)
+})
+
+test('a controller taking the lease after the resume commit fences the first dispatch', async ($, on) => {
+  const { after, a, b, w, fake } = await stoppedPR($, on)
+  after.fn = async one => {
+    if (one.op !== 'commit' || one.by !== a.sessionId) return
+    after.fn = undefined
+    await claimLease(b.$, ROOT_B, PR_BRANCH, true)
+  }
+  expect((await say($, 'resume #7')).text).toContain('Not resumed')
+  expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe(b.sessionId)
+  expect(w.run?.status).not.toBe('running')
+  expect([w.spawned, w.prompts]).toEqual([[], []])
+})
+
 test('no new dispatch after a takeover; an acknowledged action may finish, its commit is refused, its filing goes through the ledger', { timeoutMs: 15_000 }, async ($, on) => {
   const two = twoWorlds(on)
   const { w, fake, seen, after, a, b } = two
