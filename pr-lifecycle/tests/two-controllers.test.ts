@@ -204,7 +204,32 @@ test('a controller taking the lease after the resume commit fences the first dis
   }
   expect((await say($, 'resume #7')).text).toContain('Not resumed')
   expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe(b.sessionId)
+  expect(recordIn(a).postStatus).toBe('stopped')
   expect(w.run?.status).not.toBe('running')
+  expect([w.spawned, w.prompts]).toEqual([[], []])
+})
+
+test('resume does not take back a lease lost during scope, even with an unexpired cached lease', async ($, on) => {
+  const { a, b, w, fake, seen } = await stoppedPR($, on)
+  await claimLease(a.$, ROOT_A, PR_BRANCH, true)
+  seen.length = 0
+  w.git.onFetch = async () => {
+    w.git.onFetch = undefined
+    await claimLease(b.$, ROOT_B, PR_BRANCH, true)
+  }
+  expect((await say($, 'resume #7')).text).toContain('Not resumed')
+  expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe(b.sessionId)
+  expect(by(seen, a.sessionId).filter(one => !['read', 'list'].includes(one.op))).toEqual([])
+  expect(recordIn(a).postStatus).toBe('stopped')
+  expect(w.run).toBeUndefined()
+})
+
+test('a refused targeted lease starts no work and writes no command to the relay', async ($, on) => {
+  const { fake, seen, w, a } = await stoppedPR($, on)
+  fake.grant(ADAM, SLUG, 'read')
+  expect((await say($, 'resume #7')).text).toContain('refused')
+  expect(by(seen, a.sessionId).filter(one => one.op === 'commit' || one.op === 'log')).toEqual([])
+  expect(w.run).toBeUndefined()
   expect([w.spawned, w.prompts]).toEqual([[], []])
 })
 

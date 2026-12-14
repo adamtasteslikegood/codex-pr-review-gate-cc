@@ -670,7 +670,8 @@ transcript or above the prompt, depending on the host.
 | `/pr-gate log #41` | read PR 41's log, or its newest retained archive if it has no live record |
 | `/pr-gate status --branch feature/a`, `/pr-gate log --branch feature/a` | inspect a pre-PR record by exact branch name; once the PR opens, use its number |
 | `/pr-gate stop` | stop the round in flight; the record stays, and opening and merging stay held |
-| `/pr-gate resume` | continue a stopped, held or incomplete round from the record |
+| `/pr-gate resume [base]` | continue the current branch's lifecycle; before the PR opens, an optional base sets the scope |
+| `/pr-gate resume #41` | continue only PR 41's existing lifecycle, or say where to run the command |
 | `/pr-gate waive pre <reason>` | let this commit's PR open without the pre-PR review, to the base the record has now, or with no record the repository's default branch (it covers that base only); post-PR review still runs. Refused while a security P1 holds |
 | `/pr-gate waive post <reason>` | let this head merge without the review, and stop the post-PR review in flight; a security P1 needs its own waiver first |
 | `/pr-gate waive [<branch>:]<findingId> <reason>` | release one finding that holds the merge (open, reported fixed, re-verify owed, rebutted, deferred or disputed) from the merge test; the usual case is a finding the gate cannot file, a security one (R92). `<branch>:` names a merged lifecycle of another branch whose security finding blocks its archive; an id that matches more than one lifecycle is refused, and the refusal names each with its qualified command |
@@ -679,8 +680,23 @@ transcript or above the prompt, depending on the host.
 
 For example, from `feature/b` you might see `#41 feature/a` and `current: #42 feature/b`.
 Use `/pr-gate log #41` to read the first, without changing branches, taking a lease or starting a review.
-The selectors apply only to `status` and `log`. A selector that matches several lifecycles lists the candidates
-instead of guessing. A missing match never substitutes the current branch.
+`/pr-gate resume #41` from B does **not** move your session to A. If A is verified at `/a`, start a
+new Claude Code session in `/a` and run `/pr-gate resume #41` there. If you already have a session
+started at that root, use it. Changing a shell's directory in B isn't enough: the agent, its tools and
+its prompts still belong to B. The handoff takes no lease, writes no log or record, and starts no review.
+
+Explicit resume requires a unique live post-PR record with a lifecycle ID, a clean checkout (including
+untracked files), and an open GitHub PR. The session root, `origin` and its push destination, PR repository,
+head repository, branch, base and commit must agree. A fork, changed head or uncertain checkout stops the
+command. Inspect `status #41` and the PR before proceeding. If a new commit needs review, verify the new
+head yourself in the owning checkout before using the ordinary branch-based `resume`. The gate never
+switches branches, creates a worktree or stashes changes for a selector. `--branch` is for inspection only.
+
+With the shared store, explicit resume needs this checkout's matching mirror and a current read of the
+PR object. A list entry, interrupted move, pending local changes or offline mirror alone cannot authorize it.
+The ordinary offline fallback and ownership rules are unchanged. An interactive resume can take over a
+session of the same principal; a headless session cannot take a live lease. A missing or ambiguous match
+never starts a lifecycle or substitutes the current branch.
 
 `local only` means the records this plugin store can see for the repository, not every checkout.
 Cross-checkout reads require matching origin hosts and repository names. An unrecognized origin stays

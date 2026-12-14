@@ -38,6 +38,7 @@ function resumeWorld($: Parameters<TestBody>[0], on: Parameters<typeof world>[0]
   a.processed = ['seen']
   put(a)
   w.git.checkouts = { '/a': a, '/b': b }
+  w.git.roster = '{"checks":[],"waitCapMinutes":1}'
   Object.assign(w.gh, { hasPr: true, repo: a.slug, pr: a.pr, base: a.base, headRef: a.branch, prHead: a.head })
   const enter = async (rec: LifecycleRecord, isInteractive = true) => {
     w.clearState()
@@ -67,7 +68,8 @@ test('resume #41 hands B off without writes, then a session in A continues L1 on
   await w.clock.advance(2000)
   expect(JSON.stringify([...w.store])).toBe(before)
   expect([w.git.fetches, w.prompts, w.spawned, w.written]).toEqual([[], [], [], []])
-  expect(w.git.paths?.filter(line => !/git (remote get-url|rev-parse|worktree list|show refs|--no-optional-locks status)|gh pr view 41 /.test(line))).toEqual([])
+  const allowed = /git (remote get-url|rev-parse|worktree list|show refs|--no-optional-locks status)|gh pr view 41 /
+  expect(w.git.paths?.filter(line => !allowed.test(line))).toEqual([])
   await enter(a)
   const reply = await resume()
   expect(reply).toContain('Lifecycle resumed for feature/a')
@@ -83,13 +85,85 @@ test('resume #41 hands B off without writes, then a session in A continues L1 on
   expect(w.stored(recordKey(b.root, b.branch))).toEqual(b)
 })
 
+test('a fresh session in A dispatches the resumed second review in A only', async ($, on) => {
+  const { a, b, w, enter, resume } = resumeWorld($, on)
+  await enter(a)
+  await resume()
+  await w.clock.advance(90_000)
+  expect(w.git.paths?.filter(line => line.endsWith(': spawn'))).toEqual(['/a: spawn'])
+  expect(w.run).toMatchObject({ round: 2, phase: 'review', headSha: a.head })
+  expect(w.git.paths?.filter(line => !line.startsWith('/a:') && !line.startsWith('/b: git remote get-url'))).toEqual([])
+  expect(w.stored(recordKey(b.root, b.branch))).toEqual(b)
+})
+
+test('a push after selection and before the first poll cannot fast-forward A or launch a different review', async ($, on) => {
+  const { a, w, enter, resume } = resumeWorld($, on)
+  await enter(a)
+  await resume()
+  w.gh.prHead = 'new'
+  w.git.isAncestor = true
+  await w.clock.advance(90_000)
+  expect(w.git.head).toBe(a.head)
+  expect(w.run?.status).not.toBe('running')
+  expect([w.prompts, w.spawned]).toEqual([[], []])
+  expect(w.stored(recordKey(a.root, a.branch))).toMatchObject({ head: a.head, rounds: a.rounds })
+})
+
+test('a new lifecycle on the same branch before dispatch is not polled or written by the old run', async ($, on) => {
+  const { a, w, enter, resume, put } = resumeWorld($, on)
+  await enter(a)
+  await resume()
+  const replacement = { ...a, lifecycleId: 'new', pr: 53 }
+  put(replacement)
+  await w.clock.advance(90_000)
+  expect(w.stored(recordKey(a.root, a.branch))).toEqual(replacement)
+  expect([w.prompts, w.spawned]).toEqual([[], []])
+  expect(w.run?.status).not.toBe('running')
+})
+
+test('a stopped targeted run still tells the main agent once and resumes only on request after restart', async ($, on) => {
+  const { a, w, enter, resume } = resumeWorld($, on)
+  await enter(a)
+  await resume()
+  await resume('stop')
+  await w.clock.advance(2000)
+  expect(w.prompts.filter(line => line.includes('stopped the gate'))).toHaveLength(1)
+  await enter(a)
+  expect(w.run).toBeUndefined()
+  await resume()
+  expect(w.run).toMatchObject({ branch: a.branch, phase: 'collect', round: 2 })
+  expect(w.stored(recordKey(a.root, a.branch))).toMatchObject({ lifecycleId: 'L1', allowance: 2, attempts: 1 })
+})
+
+test('a targeted ready prompt is delivered only once even if repeated before the first flush', async ($, on) => {
+  const { a, w, put, enter, resume } = resumeWorld($, on)
+  put({ ...a, phase: 'ready', postStatus: undefined, rounds: [roundOf({ phase: 'post', kind: 'baseline', startHead: a.head, endHead: a.head })] })
+  await enter(a)
+  await resume()
+  await resume()
+  await w.clock.advance(2000)
+  expect(w.prompts).toHaveLength(1)
+  expect(w.prompts[0]).toContain('#41')
+})
+
+test('a queued targeted ready prompt is dropped if another checkout becomes current', async ($, on) => {
+  const { a, b, w, put, enter, resume } = resumeWorld($, on)
+  put({ ...a, phase: 'ready', postStatus: undefined, rounds: [roundOf({ phase: 'post', kind: 'baseline', startHead: a.head, endHead: a.head })] })
+  await enter(a)
+  await resume()
+  expect(w.stored(recordKey(a.root, a.branch))).toMatchObject({ phase: 'ready' })
+  Object.assign(w.git, { toplevel: b.root, branch: b.branch, head: b.head })
+  await w.clock.advance(2000)
+  expect(w.prompts).toEqual([])
+})
+
 test('an invisible, ambiguous, missing or malformed resume target never resumes B or becomes a base', async ($, on) => {
   const { a, b, w, put, enter, resume } = resumeWorld($, on)
   await enter(b)
   w.store.delete(recordKey(a.root, a.branch))
   const before = JSON.stringify([...w.store])
   expect(await resume()).toContain('not visible here')
-  for (const args of ['resume #0', 'resume #bad', 'resume #41 main', 'resume --branch feature/a', 'resume #9007199254740993']) {
+  for (const args of ['resume #0', 'resume #bad', 'resume #41 main', 'resume main #41', 'resume --branch feature/a', 'resume #9007199254740993']) {
     expect(await resume(args)).toContain('Usage:')
   }
   expect(JSON.stringify([...w.store])).toBe(before)

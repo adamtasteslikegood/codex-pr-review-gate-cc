@@ -155,6 +155,9 @@ export type Inspection = {
   record: LifecycleRecord
   source: 'local' | 'mirror' | 'pending mirror' | 'relay' | 'moving' | 'relay archive'
   checkout?: string
+  mirrorRoot?: string
+  revision?: number
+  lease?: LeaseHeld
   pending: LifecycleRecord[]
 }
 type Visibility = 'local only' | 'relay index may lag' | 'exact relay key' | 'relay unavailable' | 'relay refused' | 'repository unknown' | 'ambiguous repository'
@@ -163,10 +166,10 @@ type Discovery = { slug?: string; visibility: Visibility; matches: Inspection[] 
 
 const selectorOf = (rec: LifecycleRecord): string => rec.pr === undefined ? `@${rec.branch}` : `#${rec.pr}`
 
-async function inspectionOrigin($: Engine, root: string) {
+export async function inspectionOrigin($: Engine, root: string, push = false) {
   try {
-    const ran = await $.process.run(['git', 'remote', 'get-url', 'origin'], { cwd: root, timeoutMs: 5_000 })
-    if (ran.exitCode !== 0) return undefined
+    const ran = await $.process.run(['git', 'remote', 'get-url', ...(push ? ['--push', '--all'] : []), 'origin'], { cwd: root, timeoutMs: 5_000 })
+    if (ran.exitCode !== 0 || ran.isStdoutTruncated || /[\r\n]/.test(ran.stdout.trim())) return undefined
     const remote = ran.stdout.trim()
     const scp = /^(?:[^@\s/:]+@)?([\w.-]+):([^/].*)$/.exec(remote)
     const url = new URL(scp === null ? remote : `ssh://${scp[1]}/${scp[2]}`)
@@ -228,7 +231,7 @@ export async function inspectRecords($: Engine, root: string, bases: readonly st
   }
   const matches: Inspection[] = []
   const seen = new Map<string, Inspection>()
-  const add = (record: LifecycleRecord, source: Inspection['source']): void => {
+  const add = (record: LifecycleRecord, source: Inspection['source'], revision?: number, lease?: LeaseHeld): void => {
     const id = record.lifecycleId
     const prior = id === undefined ? undefined : seen.get(id)
     const local = source === 'local' || source === 'mirror' || source === 'pending mirror'
@@ -240,6 +243,12 @@ export async function inspectRecords($: Engine, root: string, bases: readonly st
     if (selector !== undefined && selectorOf(record) !== selector) return
     const here = live.some(one => one.root === root && (one === record || (id !== undefined && one.lifecycleId === id)))
     const match: Inspection = { record: visible, source, checkout: here ? root : local ? record.root : undefined, pending: [] }
+    if (source === 'relay' && id !== undefined) {
+      match.revision = revision
+      match.lease = lease
+      const mirrors = live.filter(one => one.lifecycleId === id && one.branch === record.branch && one.pr === record.pr && one.relayRev === revision)
+      if (mirrors.length === 1 || mirrors[0]?.root === root) match.mirrorRoot = mirrors[0]?.root
+    }
     if (id !== undefined) seen.set(id, match)
     matches.push(match)
   }
@@ -298,7 +307,7 @@ export async function inspectRecords($: Engine, root: string, bases: readonly st
         return
       }
       const record = restore(rec, locals.find(one => one.branch === rec.branch))
-      add({ ...record, slug, relayKey: key }, moving ? 'moving' : 'relay')
+      add({ ...record, slug, relayKey: key }, moving ? 'moving' : 'relay', Number(json.rev), leaseOf(json.lease))
     }
     if (selector !== undefined) await read(selector)
     if (selector === undefined || (selector.startsWith('#') && checked.has(selector))) {
@@ -357,7 +366,7 @@ export async function saveRecord($: Engine, rec: LifecycleRecord): Promise<void>
 }
 
 /** How a transaction runs: `isPure` says its work reads nothing but the record (no `$`, git, gh, agent or filing), so it may run twice. */
-export type TxOptions = { isPure?: boolean }
+export type TxOptions = { isPure?: boolean; resume?: { lifecycleId: string; revision?: number } }
 
 /**
  * Runs `work` as one atomic change of the branch's record (R1-6): no other transaction on it interleaves, and the record is released
@@ -369,7 +378,7 @@ export type TxOptions = { isPure?: boolean }
  * holds off (423) runs a pure `work` once more and throws `StaleRecord` for any other. Every other repo keeps today's local store.
  */
 export async function transact<T>($: Engine, root: string, branch: string, work: (tx: RecordTx) => Promise<T>, opts: TxOptions = {}): Promise<T> {
-  return lockRecord(root, branch, () => runTx($, root, branch, work, opts.isPure === true))
+  return lockRecord(root, branch, () => runTx($, root, branch, work, opts))
 }
 
 /** Reads, changes and writes the record atomically; undefined when there is none. A change that returns the record it was given writes nothing. */
@@ -798,9 +807,23 @@ const withLines = (rec: LifecycleRecord, at: number, lines: string[]): Lifecycle
 /** What a 409 handed back, for the one retry of a pure transaction: no second read. */
 type Given = { rev: number; record: unknown }
 
-async function runTx<T>($: Engine, root: string, branch: string, work: (tx: RecordTx) => Promise<T>, isPure: boolean): Promise<T> {
+async function runTx<T>($: Engine, root: string, branch: string, work: (tx: RecordTx) => Promise<T>, opts: TxOptions): Promise<T> {
   const mirror = await loadRecord($, root, branch)
   const found = mirror === undefined ? undefined : await sharedOf($, root, mirror)
+  let given: Given | undefined
+  if (opts.resume) {
+    const { lifecycleId, revision } = opts.resume
+    const stale = new StaleRecord(revision ?? 0, undefined, 'the selected lifecycle changed')
+    if (mirror?.lifecycleId !== lifecycleId || mirror.relayRev !== revision || !found) throw stale
+    if ('local' in found) {
+      if (revision !== undefined) throw stale
+    } else {
+      if (revision === undefined || found.key !== `#${mirror.pr}` || await $.store.get(pendingKey(root, branch)) === true) throw stale
+      const read = await readAt($, root, branch, found)
+      if ('down' in read || read.rev !== revision || (read.record as LifecycleRecord | null)?.lifecycleId !== lifecycleId) throw stale
+      given = read
+    }
+  }
   if (mirror !== undefined && found !== undefined && 'local' in found) {
     // Today's local store, read afresh: the decision read the base's file, and a record may have changed meanwhile.
     if (mirror.relayRev === undefined) {
@@ -816,11 +839,10 @@ async function runTx<T>($: Engine, root: string, branch: string, work: (tx: Reco
     return work(fallbackTx($, root, branch, mirror.relayRev, keyOf(mirror)))
   }
   let shared = found !== undefined && 'local' in found ? undefined : found
-  let given: Given | undefined
   for (let attempt = 0; ; attempt += 1) {
     const ran = await relayTx($, root, branch, shared, work, given)
     if (!('retry' in ran)) return ran.value
-    if (!isPure || attempt > 0) throw ran.retry.error
+    if (!opts.isPure || attempt > 0) throw ran.retry.error
     given = ran.retry.given
     // A retry at another object: the PR's, after a move followed, or the branch's, for a new lifecycle after the PR's.
     if (ran.retry.shared !== undefined) shared = ran.retry.shared
@@ -1279,8 +1301,11 @@ export async function ownerOf($: Engine, root: string, branch: string): Promise<
  * principal moves it between its own sessions at once), else it is claimed (a headless session never takes a live one). The answer
  * says whether this session holds it; only a lease held, or a relay down or not in use, writes the local owner too.
  */
-export async function setOwner($: Engine, root: string, branch: string, owner: Owner, opts: { isTake?: boolean } = {}): Promise<LeaseAnswer> {
+export async function setOwner(
+  $: Engine, root: string, branch: string, owner: Owner, opts: { isTake?: boolean; requireRelay?: boolean } = {},
+): Promise<LeaseAnswer> {
   const lease = await claimLease($, root, branch, opts.isTake === true)
+  if (opts.requireRelay && !('mine' in lease)) return lease
   if ('mine' in lease || 'local' in lease || 'down' in lease) await $.store.set(ownerKey(root, branch), owner)
   return lease
 }
@@ -1468,10 +1493,12 @@ export async function releaseLease($: Engine, root: string, branch: string): Pro
 export const LOG_CAP = 200
 
 /** Adds a line to the record's run log (`/pr-gate log`). Takes the record's lock: never call it from inside `updateRecord`. */
-export async function logEvent($: Engine, root: string, branch: string, kind: LogEntry['kind'], text: string): Promise<void> {
+export async function logEvent($: Engine, root: string, branch: string, kind: LogEntry['kind'], text: string, lifecycleId?: string): Promise<void> {
   const at = await $.clock.now()
-  if (await lockRecord(root, branch, () => logOnRelay($, root, branch, at, kind, text))) return
-  await updateRecord($, root, branch, rec => ({ ...rec, log: [...(rec.log ?? []), { at, kind, text: text.slice(0, 300) }].slice(-LOG_CAP) }), { isPure: true })
+  if (await lockRecord(root, branch, () => logOnRelay($, root, branch, at, kind, text, lifecycleId))) return
+  await updateRecord($, root, branch, rec => lifecycleId !== undefined && rec.lifecycleId !== lifecycleId
+    ? rec
+    : { ...rec, log: [...(rec.log ?? []), { at, kind, text: text.slice(0, 300) }].slice(-LOG_CAP) }, { isPure: true })
 }
 
 /**
@@ -1479,8 +1506,9 @@ export async function logEvent($: Engine, root: string, branch: string, kind: Lo
  * checkout that doesn't hold the lease logs too. Its text is scrubbed as the record's is (R107). A line the relay doesn't take is kept
  * in the local record's log and the round goes on; a refusal stands the store down. False for a record not on the relay.
  */
-async function logOnRelay($: Engine, root: string, branch: string, at: number, kind: LogEntry['kind'], text: string): Promise<boolean> {
+async function logOnRelay($: Engine, root: string, branch: string, at: number, kind: LogEntry['kind'], text: string, lifecycleId?: string): Promise<boolean> {
   const mirror = await loadRecord($, root, branch)
+  if (lifecycleId !== undefined && mirror?.lifecycleId !== lifecycleId) return true
   if (mirror?.relayRev === undefined) return false
   const shared = await sharedOf($, root, mirror)
   if ('local' in shared) return false

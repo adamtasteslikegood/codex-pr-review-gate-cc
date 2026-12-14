@@ -763,6 +763,7 @@ export function world(on: On): World {
     },
   } as never
   on('agent.spawn', (_$, e) => {
+    w.git.paths?.push(`${e.cwd}: spawn`)
     w.spawned.push({ prompt: e.prompt, description: e.description, ...(e.model === undefined ? {} : { model: e.model }) })
     return { model: 'test', agentId: `agent-${w.spawned.length}` }
   })
