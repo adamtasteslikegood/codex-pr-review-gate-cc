@@ -1446,7 +1446,8 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
     if (current?.lifecycleId !== stored?.lifecycleId || current?.generation !== stored?.generation || current?.pr !== stored?.pr ||
         current?.phase !== stored?.phase || live?.id !== expected?.id || live?.round !== expected?.round ||
         live?.resumeTarget?.lifecycleId !== expected?.resumeTarget?.lifecycleId) return changed
-    if (live && (current?.phase !== 'post' || live.base !== current.base || (live.resumeTarget && !matchesResume(live.resumeTarget, current)))) return changed
+    if (live && (!current || (current.phase !== 'post' && current.phase !== 'ready') || live.base !== current.base ||
+        (live.resumeTarget && !matchesResume(live.resumeTarget, current)))) return changed
     if (!current || current.phase === 'archived') return undefined
     const security = securityHolds(current)
     if (security.length === 0 && live) security.push(...securityHolds({ findings: live.findings, waivers: current.waivers }))
@@ -1461,16 +1462,25 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
   let refusal = postRefusal(stored, expected)
   if (refusal !== undefined) return refusal
   const pr = await openPrOf($, root, branch)
-  if (expected && pr && pr.number !== rec?.pr) return changed
+  if (pr && rec?.pr !== undefined && pr.number !== rec.pr) return changed
   const at = pr?.headRefOid ?? head
   // A record started here only carries the waiver: its base is the PR's, else the default branch (R1-5), else the first gated base.
   const fallback = rec === undefined && pr === undefined ? (await defaultBranchOf($, root)).name : undefined
-  if (stored?.relayRev !== undefined) await take()
-  const waived = await upsertRecord($, root, branch, async one => {
+  const recheckPost = async (one: LifecycleRecord | undefined): Promise<string | undefined> => {
+    let why: string | undefined
     await update($, runAtom, live => {
-      refusal = postRefusal(one, postRun(live))
+      why = postRefusal(one, postRun(live))
       return live ?? null
     })
+    return why
+  }
+  if (stored?.relayRev !== undefined) {
+    refusal = await transact($, root, branch, async tx => recheckPost(await tx.load()))
+    if (refusal !== undefined) return refusal
+    if (!(await claimRecord($, root, branch))) return changed
+  }
+  const waived = await upsertRecord($, root, branch, async one => {
+    refusal = await recheckPost(one)
     if (refusal !== undefined) return undefined
     const base =
       one === undefined || one.phase === 'archived'
