@@ -61,7 +61,7 @@ export async function selectResume(
   if (one === undefined) return `${name}: not visible here (${visibility}). Check /pr-gate status ${selector} in the owning checkout.`
   const rec = one.record
   const expected = `${name} (${rec.branch} at ${rec.head})`
-  const retry = `Check /pr-gate status ${selector} in the original checkout before retrying.`
+  const retry = `Check /pr-gate status ${selector} in the original checkout, then retry /pr-gate resume ${selector} when the record can be verified.`
   if ((visibility !== 'local only' && visibility !== 'exact relay key') ||
       (one.source !== 'local' && one.source !== 'relay') || one.pending.length > 0) {
     return `${expected}: ${visibility}; ${one.source} cannot confirm an active lifecycle here. ${retry}`
@@ -70,7 +70,7 @@ export async function selectResume(
   if (!checkout || !rec.lifecycleId || !rec.head || !rec.branch || rec.branch === 'HEAD' || !rec.base || rec.pr === undefined) {
     return `${expected}: no verified checkout with this lifecycle. ${retry}`
   }
-  const target = { root: checkout, slug, pr: rec.pr, branch: rec.branch, head: rec.head, base: rec.base, lifecycleId: rec.lifecycleId }
+  const target = { root: checkout, slug, pr: rec.pr, branch: rec.branch, head: rec.head, base: rec.base, lifecycleId: rec.lifecycleId, isShared: one.source === 'relay' }
   const lease = one.lease && one.lease.until > await $.clock.now() ? one.lease : undefined
   const driver = one.source === 'relay' ? lease?.holder : (await ownerOf($, checkout, rec.branch))?.sessionId
   const problem = await checkoutProblem($, target, checkout === root)

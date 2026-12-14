@@ -694,9 +694,14 @@ switches branches, creates a worktree or stashes changes for a selector. `--bran
 
 With the shared store, explicit resume needs this checkout's matching mirror and a current read of the
 PR object. A list entry, interrupted move, pending local changes or offline mirror alone cannot authorize it.
-The ordinary offline fallback and ownership rules are unchanged. An interactive resume can take over a
-session of the same principal; a headless session cannot take a live lease. A missing or ambiguous match
-never starts a lifecycle or substitutes the current branch.
+For **shared `/pr-gate resume #41` only** (R117), an interactive session claims the lease without
+taking it from another driver, even one signed in as the same person. It needs a confirmed relay heartbeat
+before dispatch, including later rounds, filings and the final prompt. A failed beat stops the run instead
+of authorizing work from a cached lease or offline mirror. Wait for connectivity and for the holder to
+release the lease or let it expire, then retry `/pr-gate resume #41` in the verified checkout.
+Bare `/pr-gate resume` keeps its normal offline fallback and same-principal interactive takeover (R105).
+Local-only records keep their ownership rules. A missing or ambiguous match never starts a lifecycle or
+substitutes the current branch.
 
 `local only` means the records this plugin store can see for the repository, not every checkout.
 Cross-checkout reads require matching origin hosts and repository names. An unrecognized origin stays

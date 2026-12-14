@@ -323,7 +323,7 @@ export type LifecycleRecord = {
   updatedAt: number
 }
 
-export type ResumeTarget = { root: string; branch: string; base: string; slug: string; pr: number; head: string; lifecycleId: string }
+export type ResumeTarget = { root: string; branch: string; base: string; slug: string; pr: number; head: string; lifecycleId: string; isShared: boolean }
 
 export type Run = {
   resumeTarget?: ResumeTarget

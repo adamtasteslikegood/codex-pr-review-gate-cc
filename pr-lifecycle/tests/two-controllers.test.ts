@@ -184,16 +184,143 @@ test('targeted resume respects a headless session’s live lease restriction', a
   expect(w.run).toBeUndefined()
 })
 
-test('targeted interactive takeover resumes the same relay object and logs exactly once', async ($, on) => {
+test('R117: targeted interactive resume waits for release, then claims the same relay object and logs exactly once', async ($, on) => {
   const { fake, seen, a, b, w } = await stoppedPR($, on)
   const id = recordIn(a).lifecycleId
   await claimLease(b.$, ROOT_B, PR_BRANCH, true)
+  const held = await say($, 'resume #7')
+  expect(held.text).toContain('Not resumed')
+  expect(held.text).toContain('/pr-gate resume #7')
+  expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe(b.sessionId)
+  expect(w.run).toBeUndefined()
+  expect(linesOf(fake, PR_OBJECT)).toEqual([])
+  await releaseLease(b.$, ROOT_B, PR_BRANCH)
   expect((await say($, 'resume #7')).text).toContain('Lifecycle resumed')
   expect(w.run).toMatchObject({ root: ROOT_A, branch: PR_BRANCH, phase: 'collect' })
   expect(recordIn(a).lifecycleId).toBe(id)
-  expect(by(seen, a.sessionId).filter(one => one.op === 'take')).toHaveLength(1)
+  const mine = by(seen, a.sessionId)
+  expect(mine.filter(one => one.op === 'take')).toEqual([])
+  expect(opsOf(mine)).toContain('claim#=200')
+  expect(opsOf(mine)).toContain('beat#=200')
   expect(linesOf(fake, PR_OBJECT).filter(line => line.text.includes('resume #7'))).toHaveLength(1)
 })
+
+test('R105: ordinary interactive resume still takes a live same-principal lease', async ($, on) => {
+  const { fake, seen, a, b, w } = await stoppedPR($, on)
+  await claimLease(b.$, ROOT_B, PR_BRANCH, true)
+  expect((await say($, 'resume')).text).toContain('Lifecycle resumed')
+  expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe(a.sessionId)
+  expect(by(seen, a.sessionId).filter(one => one.op === 'take')).toHaveLength(1)
+  expect(w.run).toMatchObject({ root: ROOT_A, branch: PR_BRANCH, phase: 'collect' })
+})
+
+test('R117: a third holder between the last read and claim cannot be evicted by explicit resume', async ($, on) => {
+  const { fake, a, b, w } = await stoppedPR($, on)
+  await claimLease(b.$, ROOT_B, PR_BRANCH, true)
+  const fetch = fake.fetch
+  const c: Checkout = { root: '/repo-3', sessionId: 'session-3', store: new Map(), $: undefined as never }
+  c.$ = engineOf(w, fetch, c.store, c.sessionId)
+  mirror(a, c, PR_BRANCH)
+  let observed = false
+  fake.fetch = async (url, init) => {
+    if (['take', 'claim'].includes(JSON.parse(bodyText(init) ?? '{}').op)) {
+      await claimLease(c.$, c.root, PR_BRANCH, true)
+      observed = fake.objects.get(PR_OBJECT)?.lease?.holder === c.sessionId
+    }
+    return fetch(url, init)
+  }
+  const answer = await say($, 'resume #7')
+  expect(observed).toBe(true)
+  expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe(c.sessionId)
+  expect(answer.text).toContain('Not resumed')
+  expect(w.run).toBeUndefined()
+  expect([w.spawned, w.prompts]).toEqual([[], []])
+})
+
+test('R117: a cached lease cannot dispatch after takeover and a relay outage', async ($, on) => {
+  const { fake, b, w } = await stoppedPR($, on)
+  w.git.roster = JSON.stringify({ ...JSON.parse(SHARED), checks: [], waitCapMinutes: 1 })
+  expect((await say($, 'resume #7')).text).toContain('Lifecycle resumed')
+  await claimLease(b.$, ROOT_B, PR_BRANCH, true)
+  fake.down = true
+  await w.clock.advance(90_000)
+  expect([w.spawned, w.prompts]).toEqual([[], []])
+  expect(w.run?.status).not.toBe('running')
+  expect(w.toasts.join(' ')).toContain('/pr-gate resume #7')
+})
+
+test('R117: the targeted reviewer needs a positive beat even immediately after a successful poll boundary', async ($, on) => {
+  const { fake, w } = await stoppedPR($, on)
+  w.git.roster = JSON.stringify({ ...JSON.parse(SHARED), checks: [], waitCapMinutes: 1 })
+  await say($, 'resume #7')
+  let lost = false
+  w.gh.onPrView = () => {
+    if (w.run?.phase !== 'review') return
+    lost = true
+    fake.down = true
+  }
+  await w.clock.advance(90_000)
+  expect(lost).toBe(true)
+  expect([w.spawned, w.prompts]).toEqual([[], []])
+  expect(w.run?.status).not.toBe('running')
+})
+
+test('R117: a targeted automatic second round stays shared and cannot launch an offline review', async ($, on) => {
+  const { fake, w } = await stoppedPR($, on)
+  w.git.roster = JSON.stringify({ ...JSON.parse(SHARED), reviewers: ['claude[bot]'], checks: [], waitCapMinutes: 1 })
+  w.gh.reviews = [{ id: 5, user: { login: 'claude[bot]' }, state: 'COMMENTED', body: '', commit_id: w.git.head, submitted_at: '1970-01-01T00:00:15Z' }]
+  w.gh.comments = [{
+    id: 11, user: { login: 'claude[bot]' }, body: '**P2** close the file', path: 'src/app.ts', line: 3, commit_id: w.git.head, created_at: '1970-01-01T00:00:15Z',
+  }]
+  await say($, 'resume #7')
+  await w.clock.advance(30_000)
+  expect(w.prompts.at(-1)).toContain('G1-1')
+  w.git.head = 'b'.repeat(40)
+  w.gh.prHead = w.git.head
+  const dispositions = [{ id: 'G1-1', action: 'fixed', severity: 'P2', replyId: '991' }]
+  await done($, turn(`ok\n${TRAILER}\n${JSON.stringify({ step: 'r1-triage', dispositions })}`))
+  const verdict = { step: 'r1-verify', verdicts: [{ id: 'G1-1', holds: true }] }
+  await done($, turn(`v\n${TRAILER}\n${JSON.stringify(verdict)}`, 'agent-1'))
+  expect(w.run).toMatchObject({ phase: 'collect', round: 2, resumeTarget: { head: w.git.head, isShared: true } })
+  fake.down = true
+  await w.clock.advance(90_000)
+  expect(w.spawned).toHaveLength(1)
+  expect(w.run?.status).not.toBe('running')
+})
+
+test('R117: a merge seen during explicit collection cannot file an issue after the relay goes away', async ($, on) => {
+  const { fake, w, a } = await stoppedPR($, on)
+  await updateRecord(a.$, ROOT_A, PR_BRANCH, rec => ({ ...rec, findings: [HELD] }))
+  await say($, 'resume #7')
+  w.gh.state = 'MERGED'
+  w.gh.onLabelCreate = () => { fake.down = true }
+  await w.clock.advance(30_000)
+  expect(w.gh.labelled).toHaveLength(1)
+  expect(w.gh.filed).toEqual([])
+  expect(w.prompts).toEqual([])
+  expect(recordIn(a).phase).not.toBe('archived')
+})
+
+for (const offline of [false, true]) {
+  test(`R117: a shared continuation needs a confirmed heartbeat for its final prompt (offline: ${offline})`, async ($, on) => {
+    const { fake, w, seen } = await stoppedPR($, on)
+    w.git.roster = JSON.stringify({ ...JSON.parse(SHARED), checks: [], waitCapMinutes: 1 })
+    await say($, 'resume #7')
+    await w.clock.advance(90_000)
+    expect(w.spawned).toHaveLength(1)
+    seen.length = 0
+    w.gh.onPrView = () => {
+      if (w.run?.status === 'passed') fake.down = offline
+    }
+    await done($, turn(review('r1-review', 'PASS'), 'agent-1'))
+    await w.clock.advance(2000)
+    expect(w.prompts).toHaveLength(offline ? 0 : 1)
+    if (!offline) {
+      expect(opsOf(seen).slice(-2)).toEqual(['beat#=200', 'release#=200'])
+      expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
+    }
+  })
+}
 
 test('a controller taking the lease after the resume commit fences the first dispatch', async ($, on) => {
   const { after, a, b, w, fake } = await stoppedPR($, on)

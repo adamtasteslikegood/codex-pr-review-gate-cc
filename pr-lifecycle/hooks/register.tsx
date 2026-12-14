@@ -242,7 +242,8 @@ const startGate = async ($: Engine, want: Start): Promise<string> => {
   const branch = (await git($, root, ['rev-parse', '--abbrev-ref', 'HEAD'])).out
   const { selection } = want
   const target = selection?.target
-  const changed = `Not resumed: the checkout, PR, lifecycle or driver changed. Check /${COMMAND} status #${target?.pr} and retry.`
+  const retry = `Check /${COMMAND} status #${target?.pr}, then retry /${COMMAND} resume #${target?.pr} when ownership and the checkout can be verified.`
+  const changed = `Not resumed: the checkout, PR, lifecycle or driver changed. ${retry}`
   if (target && (root !== target.root || branch !== target.branch)) return changed
   if (branch === '' || branch === 'HEAD') return 'Not started: HEAD is detached, so there is no branch to open a PR from.'
   // A start or a resume takes the record for this session (#13); a headless one never takes it from another.
@@ -299,8 +300,8 @@ const startGate = async ($: Engine, want: Start): Promise<string> => {
     if (head !== target.head) return changed
     const again = await selectResume($, root, sessionCwd, config.bases, `#${target.pr}`)
     if (typeof again === 'string' || JSON.stringify(again) !== JSON.stringify(selection) || (await getRun($))?.status === 'running') return changed
-    if (!(await claimRecord($, root, branch, selection))) return `Not resumed: ${heldNoteOf() ?? 'another session runs this lifecycle'}.`
-    if (!(await boundary($, target))) return changed
+    if (!(await claimRecord($, root, branch, selection))) return `Not resumed: ${heldNoteOf() ?? 'another session runs this lifecycle'}. ${retry}`
+    if (!(await boundary($, target.isShared ? { root, branch, resumeTarget: target } : target))) return changed
   }
   // Read, rebuilt and written under the record's lock (R1-6): a waiver or grant given meanwhile is not overwritten. Only git and gh
   // run inside it; the controller runs after.
@@ -1224,7 +1225,7 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
     if (run === null || run.status !== 'running') return `/${COMMAND} is not running.`
     if (isPerson(origin)) await claimRecord($, run.root, run.branch)
     dropQueued(run)
-    await finish($, run.id, 'stopped', 'Stopped by the person.')
+    await finish($, run.id, 'stopped', 'Stopped by the person.', false, isPerson(origin))
     if (isPerson(origin)) {
       await tellAgent($, run, 'stopped the gate', 'stop waiting on it. Opening and merging stay held; /pr-gate resume continues it.')
     }
@@ -1590,7 +1591,7 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'pr-gate',
-      description: 'Run pre- and post-PR review under one budget. Status lists visible records only; the optional relay index can lag.',
+      description: 'Run review under one budget. Shared resume #N waits for ownership and a confirmed heartbeat. The relay index can lag.',
       argumentHint: '[base] | status|log [#41 | --branch feature/a] | stop | resume [#41 | base] | waive pre|post|[<branch>:]<id> <reason> | allow <n> <reason> | reset',
       immediate: true,
     })
