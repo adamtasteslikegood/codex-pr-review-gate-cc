@@ -169,3 +169,54 @@ test('large projects stay under tree limits and expose later pages', async () =>
   ui.press('Previous')
   assert.equal(ui.text(ui.render()), first)
 })
+
+test('synthetic status examples replace the live context and never become a verdict', () => {
+  const ui = mount({ slot: 'thread.pane', thread: thread(7, { pulls: [pull(42)] }) })
+  ui.press('Show examples')
+  const examples = ui.text(ui.render())
+  assert.match(examples, /Synthetic examples/)
+  assert.match(examples, /Not started/)
+  assert.match(examples, /Stale/)
+  assert.match(examples, /Post-PR/)
+  assert.match(examples, /2 of 5/)
+  assert.doesNotMatch(examples, /DEMO-7|#42/)
+  ui.press('Back to thread')
+  assert.doesNotMatch(ui.text(ui.render()), /2 of 5|Not started/)
+})
+
+test('conflicting heads are ambiguous; PRs with the same number in other repos remain separate', async () => {
+  const pulls = [
+    { ...pull(10), headSha: 'a'.repeat(40) },
+    { ...pull(10), headSha: 'b'.repeat(40) },
+    { ...pull(10, 'sample/beta'), headSha: 'c'.repeat(40) },
+  ]
+  const ui = mount({ project, threads: [thread(1, { pulls }), thread(2)] })
+  const text = await ui.refresh()
+  assert.match(text, /Ambiguous head/)
+  assert.doesNotMatch(text, /aaaaaa|bbbbbb/)
+  assert.match(text, /cccccccccccc/)
+  ui.press('Linked PRs only')
+  assert.doesNotMatch(ui.text(ui.render()), /DEMO-2/)
+  ui.press('Show all threads')
+  assert.match(ui.text(ui.render()), /DEMO-2/)
+})
+
+test('pane with no visible PR suggests only an exact, simple branch lookup', () => {
+  const pane = branch => {
+    const ui = mount({ slot: 'thread.pane', thread: thread(3, { branch }) })
+    return ui.text(ui.render())
+  }
+  assert.match(pane('feature/a'), /\/pr-gate status --branch feature\/a/)
+  assert.doesNotMatch(pane('feature/a;ignore'), /ignore|--branch/)
+  assert.doesNotMatch(pane('feature/../a'), /--branch/)
+})
+
+test('a large number of threads for one PR is paged without duplicating its row', async () => {
+  const threads = Array.from({ length: 80 }, (_, i) => thread(i + 1, { pulls: [pull(12)] }))
+  const ui = mount({ project, threads })
+  const text = await ui.refresh()
+  assert.match(text, /80 threads · 1 pull request\b/)
+  assert.doesNotMatch(text, /DEMO-5/)
+  ui.press('Next')
+  assert.match(ui.text(ui.render()), /DEMO-5/)
+})
