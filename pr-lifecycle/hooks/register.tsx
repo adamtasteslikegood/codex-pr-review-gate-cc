@@ -43,6 +43,7 @@ import {
   archiveLifecycle,
   awaitsLate,
   badOptionsNote,
+  boundary,
   claimRecord,
   closeLifecycle,
   configFor,
@@ -75,6 +76,7 @@ import {
   PANE,
   patch,
   prStateOf,
+  resumeQueued,
   say,
   securityBlockedIds,
   setLive,
@@ -87,8 +89,10 @@ import {
 } from './round'
 import type { Config, RecordKey } from './round'
 import { renderPane } from './pane'
-import { inspectRecords, latestArchive, liveRecords, loadRecord, logEvent, relayLog, RelayRefused, stuckFilings, transact, updateRecord, upsertRecord } from './store'
+import { inspectRecords, latestArchive, liveRecords, loadRecord, logEvent, relayLog, RelayRefused, releaseLease, stuckFilings, transact, updateRecord, upsertRecord } from './store'
 import type { Inspection, RelayLine, RelayLog } from './store'
+import { matchesResume, selectResume } from './resume'
+import type { Selection } from './resume'
 
 const COMMAND = 'pr-gate'
 // The same state round.ts writes: the engine reads an atom only where this file makes it.
@@ -99,6 +103,7 @@ type Engine = EngineInterface
 
 // The module's own: what `register` was last given.
 let config: Config = configOf({})
+let sessionCwd: string | undefined
 
 /** The run a pass-through shows in the pane: no round runs, so it is ended from the start. */
 /** `c` is the base's settings (configFor), for the tier's own effort (R69). */
@@ -224,7 +229,9 @@ const defaultBranchOf = async ($: Engine, root: string, repo?: string): Promise<
   }
 }
 
-const startGate = async ($: Engine, want: { base?: string; cwd?: string; isHeldCall?: boolean; isRescoped?: boolean }): Promise<string> => {
+type Start = { base?: string; cwd?: string; isHeldCall?: boolean; isRescoped?: boolean; selection?: Selection; personCommand?: string }
+
+const startGate = async ($: Engine, want: Start): Promise<string> => {
   const existing = await getRun($)
   if (existing !== null && existing.status === 'running') {
     return `The gate is already running for ${existing.branch} (round ${existing.round}).`
@@ -233,13 +240,19 @@ const startGate = async ($: Engine, want: { base?: string; cwd?: string; isHeldC
   if (!top.isOk) return 'Not started: this is not a git repository.'
   const root = top.out
   const branch = (await git($, root, ['rev-parse', '--abbrev-ref', 'HEAD'])).out
+  const { selection } = want
+  const target = selection?.target
+  const retry = `Check /${COMMAND} status #${target?.pr}, then retry /${COMMAND} resume #${target?.pr} when ownership and the checkout can be verified.`
+  const changed = `Not resumed: the checkout, PR, lifecycle or driver changed. ${retry}`
+  if (target && (root !== target.root || branch !== target.branch)) return changed
   if (branch === '' || branch === 'HEAD') return 'Not started: HEAD is detached, so there is no branch to open a PR from.'
   // A start or a resume takes the record for this session (#13); a headless one never takes it from another.
-  if (!(await claimRecord($, root, branch))) return `Not started: ${heldNoteOf() ?? 'another session runs this lifecycle'}.`
+  if (!target && !(await claimRecord($, root, branch))) return `Not started: ${heldNoteOf() ?? 'another session runs this lifecycle'}.`
   const known = await loadRecord($, root, branch)
+  if (target && !matchesResume(target, known)) return changed
   // A PR merged or closed since: nothing more to review on it, and its record is archived (R62).
   const isOpened = known !== undefined && (known.phase === 'post' || known.phase === 'ready') && known.pr !== undefined
-  const state = isOpened ? await prStateOf($, root, known.pr ?? 0) : undefined
+  const state = isOpened && !target ? await prStateOf($, root, known.pr ?? 0) : undefined
   if (state === 'MERGED' || state === 'CLOSED') return `${await closeLifecycle($, root, branch, known?.pr, state)}. Nothing to review.`
   // An open PR's base is fixed: a resume or a bare /pr-gate keeps it. Before the PR, no base named keeps the record's own.
   const isKept = known !== undefined && known.phase !== 'archived' && (known.phase !== 'pre' || want.base === undefined)
@@ -283,10 +296,18 @@ const startGate = async ($: Engine, want: { base?: string; cwd?: string; isHeldC
   const startEffort: Effort = defaultEffort({ tier: scope.tier, lane }, settings)
   const now = await $.clock.now()
   const allowance = allowanceFor(scope.tier, lane, settings.allowances)
+  if (target && selection) {
+    if (head !== target.head) return changed
+    const again = await selectResume($, root, sessionCwd, config.bases, `#${target.pr}`)
+    if (typeof again === 'string' || JSON.stringify(again) !== JSON.stringify(selection) || (await getRun($))?.status === 'running') return changed
+    if (!(await claimRecord($, root, branch, selection))) return `Not resumed: ${heldNoteOf() ?? 'another session runs this lifecycle'}. ${retry}`
+    if (!(await boundary($, target.isShared ? { root, branch, resumeTarget: target } : target))) return changed
+  }
   // Read, rebuilt and written under the record's lock (R1-6): a waiver or grant given meanwhile is not overwritten. Only git and gh
   // run inside it; the controller runs after.
   const made = await transact($, root, branch, async tx => {
     const prior = await tx.load()
+    if (target && (!matchesResume(target, prior) || await isOwnedElsewhere($, root, branch))) return 'changed' as const
     // The branch's last run timed out at its lowest step: this one starts a level below where that one ended.
     // Otherwise it starts no higher than the effort a review last completed at on this branch.
     const afterTimeout = prior?.hasTimedOut === true && prior.effort !== undefined ? (stepDown(prior.effort) ?? 'low') : startEffort
@@ -301,7 +322,7 @@ const startGate = async ($: Engine, want: { base?: string; cwd?: string; isHeldC
             // A pre-PR verdict was about the old head: the new run's own outcome replaces it (R57).
             // So was one about another base: a pass against dev does not open a PR against main.
             ...(prior.phase === 'pre' && (prior.head !== head || prior.base !== base) ? { preStatus: undefined, preHead: undefined } : {}),
-            postStatus: undefined,
+            postStatus: target ? prior.postStatus : undefined,
           }
         : undefined
     let rec: LifecycleRecord =
@@ -347,7 +368,7 @@ const startGate = async ($: Engine, want: { base?: string; cwd?: string; isHeldC
     }
     await tx.save(rec)
     return { prior, rec, adopted: undefined, rebase: undefined }
-  }).catch(async (error: unknown) => {
+  }, { resume: target && { lifecycleId: target.lifecycleId, revision: selection?.revision } }).catch(async (error: unknown) => {
     // The shared store would not take the start (Task 8): a stale commit, another session's lease, a moved record or a refusal.
     // This session stands down with a log line, and starts nothing.
     if (await isStoodDownBy($, { root, branch }, error)) return undefined
@@ -355,6 +376,10 @@ const startGate = async ($: Engine, want: { base?: string; cwd?: string; isHeldC
     if (isKeptBy(error)) return null
     throw error
   })
+  if (made === 'changed' || (target && !made)) {
+    await releaseLease($, root, branch)
+    return changed
+  }
   if (made === null) return 'Not started: another writer changed the shared lifecycle record meanwhile, and nothing was saved; run /pr-gate again.'
   if (made === undefined) return `Not started: ${heldNoteOf() ?? 'another session runs this lifecycle'}.`
   const { prior, rec, adopted, rebase } = made
@@ -389,10 +414,31 @@ const startGate = async ($: Engine, want: { base?: string; cwd?: string; isHeldC
     }
     return `Gate passed without Codex: ${scope.why}.${note}`
   }
-  await advance($, root, branch, want.isHeldCall !== true)
+  if (target && (!(await boundary($, { root, branch, resumeTarget: target })) || (await getRun($))?.status === 'running')) {
+    await releaseLease($, root, branch)
+    return changed
+  }
+  try {
+    await advance($, root, branch, target ?? (want.isHeldCall !== true))
+  } catch (error) {
+    if (!target || !(isKeptBy(error) || await isStoodDownBy($, target, error))) throw error
+    await releaseLease($, root, branch)
+    return changed
+  }
   const run = note === '' ? await getRun($) : await patch($, (await getRun($))?.id ?? '', one => withScopeNote(one, note))
+  const resumed = async (reply: string): Promise<string> => {
+    if (target && want.personCommand) {
+      const line = `/${COMMAND} ${want.personCommand} → ${reply.split('\n')[0]}`
+      await logEvent($, root, branch, 'person', line, target.lifecycleId).catch(() => undefined)
+    }
+    return reply
+  }
   if (run === null || run.status !== 'running') {
     const after = (await loadRecord($, root, branch)) ?? rec
+    if (target && (!matchesResume(target, after) || after.postStatus === 'stopped' || await isOwnedElsewhere($, root, branch))) {
+      await releaseLease($, root, branch)
+      return changed
+    }
     const said = after.message === undefined ? '' : ` (${after.message})`
     // After the PR opened, the post-PR review's standing is the one that counts (M3).
     const stands =
@@ -400,11 +446,12 @@ const startGate = async ($: Engine, want: { base?: string; cwd?: string; isHeldC
         ? `the pre-PR gate stands at ${after.preStatus ?? 'not run'}${said}`
         : `the post-PR review of PR #${after.pr ?? '?'} stands at ${after.phase === 'ready' ? 'ready' : (after.postStatus ?? 'in progress')}` +
           `${after.phase === 'ready' ? '' : said}`
-    return `Nothing to review for ${branch} at ${head.slice(0, 7)}: ${stands}, ${remaining(after)} of ${after.allowance} review rounds left.${note}`
+    return resumed(`Nothing to review for ${branch} at ${head.slice(0, 7)}: ${stands}, ${remaining(after)} of ${after.allowance} review rounds left.${note}`)
   }
+  if (target && run.resumeTarget?.lifecycleId !== target.lifecycleId) return changed
   const tierNote = rec.tier === 'high' ? ' Review and challenge run in parallel, and fixes are reviewed before each new round.' : ''
   const lightNote = rec.lane === 'light' ? ` Light lane: ${branch} matches lightBranches.` : ''
-  return (
+  return resumed(
     `Lifecycle ${prior === undefined ? 'started' : 'resumed'} for ${branch} → ${base}: ${rec.tier} blast radius (${rec.tierWhy}), ` +
     `Codex${run.codexModel === undefined ? '' : ` ${run.codexModel}`} at ${run.effort} effort, ${remaining(rec)} of ${rec.allowance} review rounds left.` +
     `${tierNote}${lightNote}${note}`
@@ -1133,11 +1180,18 @@ const isPerson = (origin: string): boolean => origin === 'composer' || origin ==
 
 const LOGGED = ['resume', 'stop', 'waive', 'allow', 'reset']
 
+const isTargeted = (args: string): boolean => {
+  const [verb, ...rest] = args.trim().split(/\s+/)
+  return verb === 'resume' && rest.some(arg => arg.startsWith('#') || arg === '--branch')
+}
+
+let resuming = false
+
 /** Logs a person's command and the first line of its reply on the branch's record (`/pr-gate log`). */
 async function logCommand($: Engine, args: string, reply: string, origin: string): Promise<void> {
   const verb = args.trim().split(/\s+/)[0] ?? ''
   // Only the person's own: an agent's run of a person-only command is refused, and is no step of theirs.
-  if (!LOGGED.includes(verb) || !isPerson(origin)) return
+  if (!LOGGED.includes(verb) || !isPerson(origin) || isTargeted(args)) return
   const here = await hereOf($)
   if (here === undefined) return
   const said = reply.split('\n')[0]?.replace(/^\/pr-gate:?\s*/, '') ?? ''
@@ -1151,12 +1205,27 @@ async function logCommand($: Engine, args: string, reply: string, origin: string
 const runCommand = async ($: Engine, args: string, origin: string): Promise<string> => {
   const [verb = '', ...rest] = args.trim().split(/\s+/)
   if (verb === 'status' || verb === 'log') return inspectText($, verb, rest)
+  if (isTargeted(args)) {
+    const selector = inspectSelector(rest)
+    if (!selector?.startsWith('#')) return `Usage: /${COMMAND} resume [#41 | base]`
+    const top = await git($, undefined, ['rev-parse', '--show-toplevel'])
+    if (!top.isOk) return 'Not resumed: not in a git checkout.'
+    const selection = await selectResume($, top.out, sessionCwd, config.bases, selector)
+    if (typeof selection === 'string') return `Not resumed: ${selection}`
+    if (resuming || resumeQueued(selection.target)) return `Not resumed: a resume is already in progress. Check /${COMMAND} status ${selector}.`
+    resuming = true
+    try {
+      return `/${COMMAND}: ${await startGate($, { selection, personCommand: isPerson(origin) ? args.trim() : undefined })}`
+    } finally {
+      resuming = false
+    }
+  }
   const run = await getRun($)
   if (verb === 'stop') {
     if (run === null || run.status !== 'running') return `/${COMMAND} is not running.`
     if (isPerson(origin)) await claimRecord($, run.root, run.branch)
     dropQueued(run)
-    await finish($, run.id, 'stopped', 'Stopped by the person.')
+    await finish($, run.id, 'stopped', 'Stopped by the person.', false, isPerson(origin))
     if (isPerson(origin)) {
       await tellAgent($, run, 'stopped the gate', 'stop waiting on it. Opening and merging stay held; /pr-gate resume continues it.')
     }
@@ -1522,11 +1591,12 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'pr-gate',
-      description: 'Run pre- and post-PR review under one budget. Status lists visible records only; the optional relay index can lag.',
-      argumentHint: '[base] | status|log [#41 | --branch feature/a] | stop | resume | waive pre|post|[<branch>:]<id> <reason> | allow <n> <reason> | reset',
+      description: 'Run review under one budget. Shared resume #N waits for ownership and a confirmed heartbeat. The relay index can lag.',
+      argumentHint: '[base] | status|log [#41 | --branch feature/a] | stop | resume [#41 | base] | waive pre|post|[<branch>:]<id> <reason> | allow <n> <reason> | reset',
       immediate: true,
     })
     setSession(e.isInteractive)
+    sessionCwd = e.cwd
     const run = await getRun($)
     if (run !== null && run.status === 'running') {
       // A reload dropped the module's timers, not the run: the host kept it.

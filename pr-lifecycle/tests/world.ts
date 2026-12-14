@@ -52,6 +52,9 @@ export type World = {
     origins?: Record<string, string>
     worktrees?: string[]
     commands?: string[]
+    checkouts?: Record<string, { branch: string; head: string; dirty?: string }>
+    paths?: string[]
+    pushOrigin?: string
     /** How many `git fetch` calls fail from now on, each with `fetchError` on stderr. */
     fetchFails: number
     fetchError: string
@@ -78,6 +81,7 @@ export type World = {
   }
   /** The fake `gh`: the PR of the checked-out branch, its feedback and checks, and every call made. */
   gh: {
+    repo?: string
     pr: number
     prHead: string
     base: string
@@ -228,6 +232,7 @@ export type World = {
   files: Map<string, string>
   /** Every `$.fs.write`, in order, whether removed since or not. */
   written: { path: string; text: string }[]
+  afterWrite?: () => void
   /** `$.fs.write` fails, as a full disk or a missing directory would. */
   isWriteBroken?: boolean
   /** Every toast the mod showed the person, in order. */
@@ -392,6 +397,8 @@ export function world(on: On): World {
   })
   const fake = async (e: { argv: readonly string[]; init?: { cwd?: string } }) => {
     const args = e.argv.slice(1).join(' ')
+    const cwd = e.init?.cwd ?? w.git.toplevel
+    w.git.paths?.push(`${cwd}: ${e.argv.join(' ')}`)
     const out = (stdout: string, exitCode = 0) => ({
       value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
     })
@@ -497,18 +504,20 @@ export function world(on: On): World {
         if (w.gh.isMergedReadBroken === true && args.endsWith('--json number,headRefName,state')) throw new Error('spawn failed')
         if (!w.gh.hasPr) return out('', 1)
         const baseRefName = w.gh.baseSeq?.shift() ?? w.gh.base
-        const owner = w.gh.forkOwner ?? 'me'
+        const repo = w.gh.repo ?? 'me/repo'
+        const owner = w.gh.forkOwner ?? repo.split('/')[0]
         // Another repository's PR of the same number and branch, merged there (gate R1-4).
         const isOtherRepo = /(?:-R|--repo)\s+(?!me\/repo\b)\S+/.test(args)
         return out(JSON.stringify({
+          url: `https://github.com/${repo}/pull/${w.gh.pr}`,
           number: w.gh.pr,
           baseRefName,
           headRefName: w.gh.headRef,
           headRefOid: w.gh.prHead,
           state: isOtherRepo ? 'MERGED' : w.gh.state,
-          headRepository: { id: 'R_1', name: 'repo', nameWithOwner: `${owner}/repo` },
+          headRepository: { id: 'R_1', name: repo.split('/')[1], nameWithOwner: `${owner}/${repo.split('/')[1]}` },
           headRepositoryOwner: { id: 'U_1', login: owner },
-          isCrossRepository: owner !== 'me',
+          isCrossRepository: owner !== repo.split('/')[0],
         }))
       }
       // `gh pr checks --json`: the same check runs, by gh's buckets; none at all is gh's "no checks reported" error.
@@ -660,6 +669,15 @@ export function world(on: On): World {
       return out('')
     }
     w.git.commands?.push(args)
+    const other = cwd === w.git.toplevel ? undefined : w.git.checkouts?.[cwd]
+    if (other !== undefined) {
+      if (args === 'rev-parse --show-toplevel') return out(cwd)
+      if (args === 'rev-parse --abbrev-ref HEAD') return out(other.branch)
+      if (args === 'rev-parse HEAD') return out(other.head)
+      if (args.includes('status --porcelain')) return out(other.dirty ?? '')
+    }
+    if (args.startsWith('--no-optional-locks status')) return out(w.git.dirty)
+    if (args.startsWith('remote get-url --push') && w.git.pushOrigin !== undefined) return out(w.git.pushOrigin)
     if (args.startsWith('rev-parse --absolute-git-dir')) return out(`${w.git.toplevel}/.git\n`)
     if (args === 'worktree list --porcelain -z') return out((w.git.worktrees ?? []).map(path => `worktree ${path}\0\0`).join(''))
     if (args.startsWith('fetch')) {
@@ -730,6 +748,7 @@ export function world(on: On): World {
   }
   on('fs.write', (_$, e) => {
     write(e.path, e.text)
+    w.afterWrite?.()
     return { value: undefined }
   })
   // The tests' own `$` has no `process`, and the host refuses it to a module that never calls it: this engine stand-in runs the same fake.
@@ -746,6 +765,7 @@ export function world(on: On): World {
     },
   } as never
   on('agent.spawn', (_$, e) => {
+    w.git.paths?.push(`${e.cwd}: spawn`)
     w.spawned.push({ prompt: e.prompt, description: e.description, ...(e.model === undefined ? {} : { model: e.model }) })
     return { model: 'test', agentId: `agent-${w.spawned.length}` }
   })

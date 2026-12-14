@@ -6,6 +6,9 @@
 
 import { atom, update } from 'claude-code'
 import type { EngineInterface, PluginOptions } from 'claude-code'
+import type { ResumeTarget } from '../types'
+import { checkoutProblem, matchesResume } from './resume'
+import type { Selection } from './resume'
 
 import type { CheckState, Effort, Evidence, Finding, LifecycleRecord, LogEntry, MergeMethod, Pending, RanModels, Role, RoundRecord, Run, RunStatus, Severity, Standing, Step, Waiver } from '../types'
 import {
@@ -456,13 +459,19 @@ export async function sessionIdOf($: Engine): Promise<string> {
  * lease, which only the same principal may while it is live, and a headless one claims it; a 423 is false, and `heldNoteOf` says who
  * holds it until when. A relay that refuses this checkout is false too: it stands down, never falls back.
  */
-export async function claimRecord($: Engine, root: string, branch: string): Promise<boolean> {
+export async function claimRecord($: Engine, root: string, branch: string, selection?: Selection): Promise<boolean> {
   heldNote = undefined
   const now = await $.clock.now()
   const id = await sessionIdOf($)
   const before = await ownerOf($, root, branch)
+  if (selection && (!matchesResume(selection.target, await loadRecord($, root, branch)) || before?.sessionId !== selection.driver)) return false
   if (!isInteractive && isHeldByOther(before, id, now)) return false
-  const lease = await setOwner($, root, branch, { sessionId: id, beatAt: now }, { isTake: isInteractive })
+  const requireRelay = selection?.target.isShared === true
+  const lease = await setOwner($, root, branch, { sessionId: id, beatAt: now }, { isTake: isInteractive && !requireRelay, requireRelay })
+  if (requireRelay && ('down' in lease || 'local' in lease)) {
+    heldNote = 'the relay could not confirm ownership'
+    return false
+  }
   if ('held' in lease || 'lost' in lease || 'refused' in lease || 'free' in lease) {
     const held = 'held' in lease ? lease.held : 'lost' in lease ? lease.held : undefined
     // A refused credential says so, as a stand-down on a refused commit does: never a bare "another session runs this lifecycle".
@@ -473,7 +482,8 @@ export async function claimRecord($: Engine, root: string, branch: string): Prom
   beatEvery = 'mine' in lease ? RELAY_BEAT_MS : BEAT_MS
   beatAt = now
   if (before !== undefined && before.sessionId !== id) {
-    await logEvent($, root, branch, 'session', `session ${id.slice(0, 8)} took the record over from ${before.sessionId.slice(0, 8)}`)
+    const line = `session ${id.slice(0, 8)} took the record over from ${before.sessionId.slice(0, 8)}`
+    await logEvent($, root, branch, 'session', line, selection?.target.lifecycleId)
   }
   return true
 }
@@ -491,13 +501,13 @@ export async function isOwnedElsewhere($: Engine, root: string, branch: string):
  */
 async function beat($: Engine, run: Run, now: number): Promise<boolean> {
   if (beatAt !== 0 && now - beatAt < beatEvery) return true
-  const lease = await beatLease($, run.root, run.branch)
+  const lease = await beatLease($, run.root, run.branch, async () => !run.resumeTarget?.isShared)
   if ('mine' in lease) {
     beatEvery = RELAY_BEAT_MS
     beatAt = now
     return true
   }
-  if (!('local' in lease) && !('down' in lease)) return false
+  if (run.resumeTarget?.isShared || (!('local' in lease) && !('down' in lease))) return false
   beatEvery = BEAT_MS
   if (await isOwnedElsewhere($, run.root, run.branch)) return false
   return claimRecord($, run.root, run.branch)
@@ -510,20 +520,52 @@ export async function isStillMine($: Engine, run: Pick<Run, 'root' | 'branch'>):
   return false
 }
 
+async function pauseResume($: Engine, run: RecordKey, problem: string): Promise<void> {
+  const target = run.resumeTarget
+  if (!target) return
+  const message = `${problem}; check /pr-gate status #${target.pr}.`
+  $.ui.status(`pr-gate: ${message}`)
+  if (!run.id) return
+  const stopped = await patch($, run.id, one => ({ ...one, status: 'stopped', phase: 'done', message, pending: [] }))
+  if (!stopped || !matchesResume(target, await loadRecord($, target.root, target.branch))) return
+  if (!(await isOwnedElsewhere($, target.root, target.branch))) {
+    await updateRecord($, target.root, target.branch, one => matchesResume(target, one) ? { ...one, postStatus: 'stopped', message } : one)
+    await releaseLease($, target.root, target.branch)
+  }
+}
+
 /**
  * An action boundary (Task 8, spec §4): called before each agent turn, sub-agent spawn and gh write. On the relay it beats the
  * lease (or claims one this session doesn't keep) and is true only on a 200; a 409, 423 or 410 has emptied the kept lease, and this
  * session stands down. A relay down, or a record not on it, answers `isStillMine`. A step already in flight may finish.
  */
-export async function boundary($: Engine, run: Pick<Run, 'root' | 'branch'>): Promise<boolean> {
+export async function boundary($: Engine, run: RecordKey): Promise<boolean> {
+  const target = run.resumeTarget
+  if (target) {
+    const at = run.headSha ? { ...target, head: run.headSha } : target
+    const problem = await checkoutProblem($, at, true, run.closed)
+    const current = await loadRecord($, target.root, target.branch)
+    const matches = run.archivedGeneration === undefined ? matchesResume(target, current)
+      : current?.phase === 'archived' && current.generation === run.archivedGeneration && current.head === target.head
+    if (problem || !matches) {
+      await pauseResume($, run, problem ?? 'the selected lifecycle changed')
+      return false
+    }
+    if (run.id && !(await isRunning($, run.id))) return false
+  }
+  return confirmOwner($, run)
+}
+
+async function confirmOwner($: Engine, run: RecordKey): Promise<boolean> {
   // With no running run of this record, a boundary beats only a lease this session keeps (Task 8 review): never claims one, which
   // nothing would beat or release. The end of a run's prompt, after its release, then leaves the relay with no lease.
-  const isRunning = async (): Promise<boolean> => {
+  const mayClaim = async (): Promise<boolean> => {
+    if (run.resumeTarget?.isShared) return false
     const live = await getRun($)
     return live !== null && live.status === 'running' && sameRecord(live, run)
   }
-  const lease = await beatLease($, run.root, run.branch, isRunning)
-  if ('local' in lease || 'down' in lease || 'unkept' in lease) return isStillMine($, run)
+  const lease = await beatLease($, run.root, run.branch, mayClaim)
+  if (!run.resumeTarget?.isShared && ('local' in lease || 'down' in lease || 'unkept' in lease)) return isStillMine($, run)
   if ('mine' in lease) {
     // A boundary's beat is the ticker's too: its next falls RELAY_BEAT_MS after this one.
     beatEvery = RELAY_BEAT_MS
@@ -557,7 +599,7 @@ export const isKeptBy = (error: unknown): boolean => error instanceof StaleRecor
  * Another session runs this record's lifecycle: this one drops its copy of the run, unfinished, and leaves the record alone. Its
  * line goes through `logEvent`, the relay's lease-free `log` for a record there (spec §5), never a commit.
  */
-async function standDown($: Engine, run: Pick<Run, 'root' | 'branch'>, held?: LeaseHeld, why?: string): Promise<void> {
+async function standDown($: Engine, run: RecordKey, held?: LeaseHeld, why?: string): Promise<void> {
   const live = await getRun($)
   if (live === null || (live.root === run.root && live.branch === run.branch)) {
     stopTicker()
@@ -566,11 +608,15 @@ async function standDown($: Engine, run: Pick<Run, 'root' | 'branch'>, held?: Le
   }
   // Its kept lease is gone too (spec §4): its next ownership check reads the relay, and never answers "mine" from the cache.
   await dropLease($, run.root, run.branch)
-  $.ui.status(held === undefined ? 'pr-gate: another session runs this lifecycle' : `pr-gate: ${heldText(held)}`)
-  const text = `session ${(await sessionIdOf($)).slice(0, 8)} stood down: another session runs the record`
+  const retry = run.resumeTarget?.isShared
+    ? `The relay did not confirm ownership. Wait for connectivity and lease release or expiry, then retry /pr-gate resume #${run.resumeTarget.pr}.`
+    : undefined
+  if (retry) $.ui.toast(`pr-gate: ${retry}`)
+  $.ui.status(`pr-gate: ${retry ?? (held === undefined ? 'another session runs this lifecycle' : heldText(held))}`)
+  const text = `session ${(await sessionIdOf($)).slice(0, 8)} stood down: ${retry ?? 'another session runs the record'}`
   const said = held !== undefined ? `${text} (${heldText(held)})` : why !== undefined ? `${text} (${why})` : text
   // A relay that refuses the line too stands nothing further down: the session already did.
-  await logEvent($, run.root, run.branch, 'session', said).catch(() => undefined)
+  await logEvent($, run.root, run.branch, 'session', said, run.resumeTarget?.lifecycleId).catch(() => undefined)
 }
 
 export const isLiveNow = (): boolean => isLive
@@ -599,15 +645,27 @@ let holdDepth = 0
 let batch = 0
 let queued: Queued[] = []
 
+export const resumeQueued = (target: ResumeTarget): boolean => queued.some(one =>
+  one.key.resumeTarget?.lifecycleId === target.lifecycleId && sameRecord(one.key, target))
+
 /** The record a prompt is about: it is sent only while this session still holds it (#13). */
-export type RecordKey = Pick<Run, 'root' | 'branch'>
+export type RecordKey = Pick<Run, 'root' | 'branch' | 'resumeTarget'> & Partial<Pick<Run, 'id' | 'headSha'>> & {
+  closed?: 'MERGED' | 'CLOSED'
+  archivedGeneration?: number
+}
 
 const sameRecord = (a: RecordKey, b: RecordKey): boolean => a.root === b.root && a.branch === b.branch
 
 /** Submits a prompt unless another session took its record meanwhile; this one then stands down instead (#13). */
 async function deliver($: Engine, key: RecordKey, text: string): Promise<void> {
-  if (!(await boundary($, key))) return
-  await $.prompt.submit({ text }).catch(() => undefined)
+  const { root, branch, resumeTarget, closed, archivedGeneration } = key
+  if (resumeTarget && (await getRun($))?.status === 'running') return
+  try {
+    if (!(await boundary($, { root, branch, resumeTarget, closed, archivedGeneration }))) return
+    await $.prompt.submit({ text }).catch(() => undefined)
+  } finally {
+    if (resumeTarget?.isShared) await releaseLease($, root, branch)
+  }
 }
 
 /**
@@ -857,6 +915,9 @@ export function startTicker($: Engine): void {
         isLive = false
         return
       }
+      if (run.resumeTarget && (beatAt === 0 || now - beatAt >= beatEvery) && !matchesResume(run.resumeTarget, await loadRecord($, run.root, run.branch))) {
+        return pauseResume($, run, 'the selected lifecycle changed')
+      }
       if (!(await beat($, run, now))) {
         await standDown($, run)
         return
@@ -918,7 +979,7 @@ export function startTicker($: Engine): void {
           // A fixer stopped here may still finish: who it is outlives the run, so its late answer is kept, never dropped (R99).
           if (fixer !== undefined) await keepLate($, run, fixer)
           await noteAttempt($, run, why)
-          const ended = await finish($, run.id, 'error', why, true)
+          const ended = await finish($, run.id, 'error', why, true, true)
           // The stop is told to the agent, with its next step, as a hold is (R99): a toast alone left it waiting on a run that had ended.
           if (ended !== null) await say($, ended, timeoutPrompt(ended, why, fixer?.agentId !== undefined))
         }
@@ -1098,7 +1159,7 @@ async function requeueMidTurn($: Engine, run: Run, now: number): Promise<boolean
  * Ends the run in flight. It opens no pull request (the controller decides that); it writes
  * where the branch's next Codex effort starts onto the record. Returns the ended run, or null.
  */
-export async function finish($: Engine, id: string, status: RunStatus, message: string, hasTimedOut = false): Promise<Run | null> {
+export async function finish($: Engine, id: string, status: RunStatus, message: string, hasTimedOut = false, willPrompt = false): Promise<Run | null> {
   const now = await $.clock.now()
   const isOpenable = status === 'passed' || status === 'exhausted' || status === 'waived'
   // A stop mid-round is an attempt: its effort and its findings are kept.
@@ -1149,7 +1210,7 @@ export async function finish($: Engine, id: string, status: RunStatus, message: 
     }
   }, { isPure: true })
   // The lease this run claimed or took goes back at its end (Task 8); a release that doesn't land is owed.
-  await releaseLease($, ended.root, ended.branch)
+  if (!willPrompt || !ended.resumeTarget?.isShared) await releaseLease($, ended.root, ended.branch)
   $.ui.status(undefined)
   $.ui.toast(`pr-gate ${status}: ${message}`.slice(0, 300))
   // A post-PR run that ends leaves a record with a PR and no run: the merge watcher reads its state from now on (spec §5.13.3).
@@ -1234,6 +1295,7 @@ export async function closeLifecycle(
   pr: number | undefined,
   state: 'MERGED' | 'CLOSED',
   isWatch = false,
+  source?: Run,
 ): Promise<string> {
   // One close of a branch's lifecycle at a time in this process (the agent's merge and a poll's R62 close can meet): a second one
   // while the first runs does nothing, so no issue is reopened or filed twice. The first one archives the record or blocks it.
@@ -1241,7 +1303,9 @@ export async function closeLifecycle(
   if (closing.has(key)) return `PR #${pr ?? '?'} from ${branch}: the gate is already closing its lifecycle`
   closing.add(key)
   try {
-    return await closeOnce($, root, branch, pr, state, isWatch)
+    const driver = source?.resumeTarget && { root, branch, id: source.id, resumeTarget: source.resumeTarget, closed: state }
+    if (driver && !(await boundary($, driver))) return 'The selected lifecycle changed.'
+    return await closeOnce($, root, branch, pr, state, isWatch, driver)
   } finally {
     closing.delete(key)
   }
@@ -1289,13 +1353,16 @@ const isSecurityOnlyBlocked = (rec: LifecycleRecord): boolean =>
  */
 const blockSaid = new Map<string, string>()
 
-async function closeOnce($: Engine, root: string, branch: string, pr: number | undefined, state: 'MERGED' | 'CLOSED', isWatch: boolean): Promise<string> {
+async function closeOnce(
+  $: Engine, root: string, branch: string, pr: number | undefined, state: 'MERGED' | 'CLOSED', isWatch: boolean, driver?: RecordKey,
+): Promise<string> {
   const rec = await loadRecord($, root, branch)
   const replaced = `PR #${pr ?? '?'} from ${branch} was merged, but its lifecycle was stopped, reset or replaced while the gate checked its follow-up issues: ` +
     'nothing was written for it'
   // The state read was of PR `pr` (wave 2b gate R2-3): a record that now names another PR, or none, is a reset and a fresh start
   // since that read, and the old PR's merge or close never ends it.
   if (rec !== undefined && rec.phase !== 'archived' && pr !== undefined && rec.pr !== pr) return replaced
+  if (driver?.resumeTarget && !matchesResume(driver.resumeTarget, rec)) return replaced
   let open: Finding[] = []
   // Security findings still holding at the merge that their Jira tickets track (spec §5.13.7): archived, and the person is told.
   let tracked: Finding[] = []
@@ -1313,11 +1380,12 @@ async function closeOnce($: Engine, root: string, branch: string, pr: number | u
       let got: LifecycleRecord | undefined
       let threw: string | undefined
       try {
-        got = await fileIssues($, rec, mergeKindOf(rec))
+        got = await fileIssues($, rec, mergeKindOf(rec), driver)
       } catch (error) {
         threw = (error instanceof Error ? error.message : String(error)).slice(0, 200)
       }
       if (got === undefined) {
+        if (driver && !(await boundary($, driver))) return replaced
         // A reset or a fresh start while gh ran: nothing more is written (A6). Otherwise another filing pass of this branch held it,
         // or the filing threw: a failed check, which the next watcher beat or a resume runs again, never a success.
         const latest = await loadRecord($, root, branch)
@@ -1335,7 +1403,7 @@ async function closeOnce($: Engine, root: string, branch: string, pr: number | u
     // §5.12's check runs even when a filing failed: both run in this close, and either failing blocks the record.
     let checked: MergeCheck
     try {
-      checked = await checkIssuesAfterMerge($, filed)
+      checked = await checkIssuesAfterMerge($, filed, driver)
     } catch (error) {
       // Never silent (the gate can't get stuck): a check that threw is a failed check, and resume runs it again.
       const said = (error instanceof Error ? error.message : String(error)).slice(0, 200)
@@ -1391,7 +1459,9 @@ async function closeOnce($: Engine, root: string, branch: string, pr: number | u
     if (why !== '') {
       // A collection in flight ends here: its next poll would only run the check again. The watcher, or a resume, does that.
       const run = await getRun($)
-      if (run !== null && run.status === 'running' && run.root === root && run.branch === branch) await finish($, run.id, 'blocked', why.slice(0, 300))
+      if (run !== null && run.status === 'running' && run.root === root && run.branch === branch) {
+        await finish($, run.id, 'blocked', why.slice(0, 300), false, driver !== undefined)
+      }
       // The watcher's next beat finding the same block says nothing new; a resume, a waiver or a session start says it again.
       const kinds = `${saved.generation ?? 0}|${failed.map(one => one.split(' (')[0]).join(',')}|${security.map(f => f.id).join(',')}`
       const isRepeat = isWatch && blockSaid.get(key) === kinds
@@ -1411,7 +1481,7 @@ async function closeOnce($: Engine, root: string, branch: string, pr: number | u
             ]),
       ]
       if (security.length > 0) $.ui.toast(`pr-gate: ${`PR #${pr ?? '?'} from ${branch} ${MERGE_SECURITY} ${security.map(f => `${f.id} [${f.severity}] ${titleOf(f)}`).join('; ')}`.slice(0, 280)}`)
-      await say($, saved, `pr-gate: ${why}. ${steps.join(' ')}`)
+      await say($, driver ?? saved, `pr-gate: ${why}. ${steps.join(' ')}`)
       return why
     }
     blockSaid.delete(key)
@@ -1431,7 +1501,9 @@ async function closeOnce($: Engine, root: string, branch: string, pr: number | u
     if (latest === undefined || latest.phase === 'archived' || (latest.generation ?? 0) !== (rec.generation ?? 0)) return state === 'MERGED' ? replaced : said
   }
   const run = await getRun($)
-  if (run !== null && run.status === 'running' && run.root === root && run.branch === branch) await finish($, run.id, 'stopped', `${said}.`)
+  if (driver && !(await boundary($, driver))) return replaced
+  const hasNotice = driver !== undefined && (open.length > 0 || tracked.length > 0)
+  if (run !== null && run.status === 'running' && run.root === root && run.branch === branch) await finish($, run.id, 'stopped', `${said}.`, false, hasNotice)
   const did = await archiveLifecycle($, root, branch, await $.clock.now(), rec === undefined ? undefined : (rec.generation ?? 0))
   const still = [
     ...(open.length === 0 ? [] : [`Follow-up issues still open: ${open.map(issueLine).join('; ')}.`]),
@@ -1442,7 +1514,10 @@ async function closeOnce($: Engine, root: string, branch: string, pr: number | u
             'Tell the person now, naming each finding and its ticket.',
         ]),
   ]
-  if (did && still.length > 0) await say($, { root, branch }, `pr-gate: PR #${pr ?? '?'} merged. ${still.join(' ')}`)
+  if (did && still.length > 0) {
+    const notice = driver ? { ...driver, archivedGeneration: (rec?.generation ?? 0) + 1 } : { root, branch }
+    await say($, notice, `pr-gate: PR #${pr ?? '?'} merged. ${still.join(' ')}`)
+  } else if (hasNotice && driver?.resumeTarget?.isShared) await releaseLease($, root, branch)
   if (did && tracked.length > 0) {
     $.ui.toast(`pr-gate: PR #${pr ?? '?'} from ${branch} merged with security findings tracked in Jira, not settled: ${tracked.map(ticketLine).join('; ')}`.slice(0, 280))
   }
@@ -1555,10 +1630,9 @@ async function watchBeat($: Engine): Promise<void> {
 // ----------------------------------------------------------- the steps
 
 async function spawn($: Engine, run: Run, role: Role, prompt: string): Promise<{ isStarted: boolean; agentId?: string }> {
-  // An action boundary (Task 8): a session that lost the lease starts no sub-agent; it has stood down.
-  if (!(await boundary($, run))) return { isStarted: false }
   // The base's own setting, if it has one (R67, R68); no model inherits the session's.
   const model = agentModelFor(role, run.lifecycle, (await configFor($, run.root, run.base)).config)
+  if (!(await boundary($, run)) || (run.resumeTarget && !(await isRunning($, run.id)))) return { isStarted: false }
   const started = await $.agent.spawn({
     prompt,
     description: `pr-lifecycle r${run.round} ${role}`,
@@ -1704,9 +1778,9 @@ async function beginCollect($: Engine, id: string): Promise<void> {
  * Asks a requestReview reviewer to review the PR again: the POST to `requested_reviewers` (1.4.0). A failed or hung request is logged,
  * never a stop. False when its action boundary was lost: this session stood down and asked nobody (R114).
  */
-async function askAgain($: Engine, rec: LifecycleRecord, who: string): Promise<boolean> {
+async function askAgain($: Engine, rec: LifecycleRecord, who: string, driver?: Run): Promise<boolean> {
   // An action boundary (Task 8): a gh write.
-  if (!(await boundary($, rec))) return false
+  if (!(await boundary($, driver?.resumeTarget ? driver : rec))) return false
   const args = ['gh', 'api', '-X', 'POST', `repos/${rec.slug ?? ''}/pulls/${rec.pr ?? ''}/requested_reviewers`, '-f', `reviewers[]=${who}`]
   let why: string | undefined
   try {
@@ -1812,7 +1886,8 @@ export async function noteArrival(
   // Written only over the arrival this read: one another poll wrote meanwhile, for another head, is not replaced by an older one.
   if (next !== stored) {
     await updateRecord($, root, branch, one =>
-      one.headArrival === undefined || one.headArrival.head === read?.head || one.headArrival.head === head ? { ...one, headArrival: next } : one,
+      one.lifecycleId === rec.lifecycleId && (one.headArrival === undefined || one.headArrival.head === read?.head || one.headArrival.head === head)
+        ? { ...one, headArrival: next } : one,
       { isPure: true },
     )
   }
@@ -1828,7 +1903,7 @@ const isoOf = (at: number): string => new Date(at).toISOString().replace(/\.\d{3
  * again, once per head, and its reply covers the head; any other roster reviewer's comment counts for the head. Both are logged.
  * Returns the coverage with the counted comments placed on the head.
  */
-async function guessCover($: Engine, rec: LifecycleRecord, roster: Roster, arrival: HeadArrival, cover: Feedback[]): Promise<Feedback[]> {
+async function guessCover($: Engine, rec: LifecycleRecord, roster: Roster, arrival: HeadArrival, cover: Feedback[], driver?: Run): Promise<Feedback[]> {
   const head = arrival.head
   const doubtful = cover.filter(one => one.kind === 'comment' && one.head === undefined && one.at < arrival.at && roster.reviewers.includes(one.reviewer))
   const asked = new Set(arrival.asked ?? [])
@@ -1853,7 +1928,7 @@ async function guessCover($: Engine, rec: LifecycleRecord, roster: Roster, arriv
         if (asked.has(name)) continue
         // A boundary this session lost (R114): it stood down, so the pass ends here. With its run gone, the next reviewer's boundary
         // would pass on a lease nobody holds, and nothing was asked that a log line or the record could say was.
-        if (!(await askAgain($, rec, name))) return cover
+        if (!(await askAgain($, rec, name, driver))) return cover
         asked.add(name)
         await logEvent($, rec.root, rec.branch, 'head', `${one.reviewer}: comment at ${isoOf(one.at)} may predate ${head.slice(0, 7)}; asked again`)
       } else {
@@ -2320,6 +2395,7 @@ async function pollOnce($: Engine, seen: Run): Promise<void> {
   const isTurn = run.phase === 'triage'
   await patch($, run.id, one => ({ ...one, collect: one.collect === undefined ? one.collect : { ...one.collect, polledAt: now } }))
   const rec = await loadRecord($, run.root, run.branch)
+  if (run.resumeTarget && !matchesResume(run.resumeTarget, rec)) return pauseResume($, run, 'the selected lifecycle changed')
   if (rec === undefined) {
     await finish($, run.id, 'error', `The lifecycle record of ${run.branch} is gone, so post-PR round ${run.round} cannot go on. Run /pr-gate to start it again.`)
     return
@@ -2332,9 +2408,10 @@ async function pollOnce($: Engine, seen: Run): Promise<void> {
     got = { isOk: false, why: `gh failed (${said.slice(0, 160)}); check gh auth login, rate limits and the network`, feedback: [], checks: [], prHead: rec.head }
   }
   if (got.closed !== undefined) {
-    await closeLifecycle($, run.root, run.branch, rec.pr, got.closed)
+    await closeLifecycle($, run.root, run.branch, rec.pr, got.closed, false, run)
     return
   }
+  if (run.resumeTarget && !isTurn && !(await boundary($, run))) return
   if (!got.isOk) {
     // A triage turn is answering: a failed poll is tried again at the next one, not a stop under the agent's feet.
     if (isTurn) return
@@ -2400,7 +2477,7 @@ async function pollOnce($: Engine, seen: Run): Promise<void> {
   const roster = await rosterOf($, run.root, run.base)
   let cover = got.cover ?? got.feedback
   if (roster !== undefined && arrival !== undefined && !arrival.isPushTime) {
-    cover = await guessCover($, (await loadRecord($, run.root, run.branch)) ?? rec, roster, arrival, cover)
+    cover = await guessCover($, (await loadRecord($, run.root, run.branch)) ?? rec, roster, arrival, cover, run)
   }
   const capMs = (roster?.waitCapMinutes ?? config.waitCapMs / 60_000) * 60_000
   // The base's required checks (R86): unknown makes every reported check stand in.
@@ -2586,7 +2663,7 @@ async function failPost($: Engine, run: Run, why: string): Promise<void> {
   // A run stopped or waived meanwhile failed nothing: no attempt, no message (finding 29, R80).
   if (!(await isRunning($, run.id))) return
   await noteAttempt($, run, why)
-  await finish($, run.id, 'error', `Post-PR round ${run.round} stopped: ${why}.`)
+  await finish($, run.id, 'error', `Post-PR round ${run.round} stopped: ${why}.`, false, true)
   await say($, run, `pr-gate: post-PR round ${run.round} on ${run.branch} stopped: ${why}.`)
 }
 
@@ -2615,7 +2692,7 @@ async function beginTriage($: Engine, id: string, isFromCommand = false, isMidCo
     got = { isOk: false, why, feedback: [], checks: [], prHead: prior.head }
   }
   if (got.closed !== undefined) {
-    await closeLifecycle($, run.root, run.branch, prior.pr, got.closed)
+    await closeLifecycle($, run.root, run.branch, prior.pr, got.closed, false, run)
     return
   }
   // Each long await below re-reads the run: one stopped or waived meanwhile asks nothing and decides nothing (finding 29, R80).
@@ -2813,10 +2890,10 @@ export async function untriagedFeedback($: Engine, rec: LifecycleRecord): Promis
 }
 
 /** Triages feedback that arrived after the lifecycle was ready, on the same head, as an answer run: no round, no allowance (R76). */
-async function startLateTriage($: Engine, rec: LifecycleRecord): Promise<void> {
+async function startLateTriage($: Engine, rec: LifecycleRecord, target?: ResumeTarget): Promise<void> {
   const now = await $.clock.now()
   const run = answerRun(rec, [], now, (await configFor($, rec.root, rec.base)).config)
-  await update($, runAtom, () => run)
+  if (!(await installRun($, run, rec, target))) return
   await update($, tickAtom, () => now)
   isLive = true
   startTicker($)
@@ -2870,6 +2947,7 @@ async function afterTriage($: Engine, run: Run): Promise<void> {
   // the list, to itself, on a cycle, or one Codex already refused is no answer, and the item is asked about again.
   const proposed = readLinks(run.pending[0]?.answer ?? '')
   const start = await loadRecord($, run.root, run.branch)
+  if (run.resumeTarget && !matchesResume(run.resumeTarget, start)) return pauseResume($, run, 'the selected lifecycle changed')
   const kept = start?.findings ?? []
   // The round and the record's generation this turn settles (A4): kept from the start, and read again after each await below.
   const generation = start?.generation ?? 0
@@ -2907,7 +2985,8 @@ async function afterTriage($: Engine, run: Run): Promise<void> {
     const live = await getRun($)
     if (live === null || live.id !== run.id || live.status !== 'running' || live.round !== run.round) return false
     if (isMid && live.isSettling !== now) return false
-    return ((await loadRecord($, run.root, run.branch))?.generation ?? 0) === generation
+    const current = await loadRecord($, run.root, run.branch)
+    return (current?.generation ?? 0) === generation && (!run.resumeTarget || matchesResume(run.resumeTarget, current))
   }
   // Before anything can end the round: answered feedback is processed and its replies are known, so no reply is asked for twice.
   // Feedback still without an answer is not processed (R34): a later round asks again.
@@ -2917,7 +2996,7 @@ async function afterTriage($: Engine, run: Run): Promise<void> {
   // Checked again under the record's lock: a reset since isOwn writes nothing into the new record, and this turn stands down.
   let isReset = false
   const rec = await updateRecord($, run.root, run.branch, one => {
-    if ((one.generation ?? 0) !== generation) {
+    if ((one.generation ?? 0) !== generation || (run.resumeTarget && !matchesResume(run.resumeTarget, one))) {
       isReset = true
       return one
     }
@@ -2996,7 +3075,7 @@ async function afterTriage($: Engine, run: Run): Promise<void> {
   }
   if (!(await isOwn())) return
   if (state === 'MERGED' || state === 'CLOSED') {
-    await closeLifecycle($, run.root, run.branch, rec.pr, state)
+    await closeLifecycle($, run.root, run.branch, rec.pr, state, false, run)
     return
   }
   if (!local.isOk || prHead === undefined) {
@@ -3064,7 +3143,7 @@ async function afterTriage($: Engine, run: Run): Promise<void> {
       const live = await getRun($)
       if (live === null || live.id !== run.id || live.status !== 'running' || live.round !== run.round) return
       if (((await loadRecord($, run.root, run.branch))?.generation ?? 0) !== generation) return
-      await askAgain($, rec, who)
+      if (!(await askAgain($, rec, who, { ...run, headSha: endHead }))) return
     }
   }
   // Codex checks the fixes and rebuttals on the head the round ends on (R72): a reported fix is about that head, and syncToHead
@@ -3128,6 +3207,24 @@ const checkLabel = (round: number, checked: readonly Finding[]): string => {
   return `Round ${round} · codex ${fixes === checked.length ? 'verifies the fixes' : `checks the ${kinds.join(' and ')}`}`
 }
 
+async function postReport(
+  $: Engine, key: RecordKey, saved: LifecycleRecord | undefined, render: (rec: LifecycleRecord, standing?: Standing) => string,
+): Promise<void> {
+  let handedOff = false
+  try {
+    if (!saved) return
+    const pr = saved.pr === undefined ? undefined : { number: saved.pr, baseRefName: saved.base, headRefOid: saved.head }
+    const standing = pr === undefined ? undefined : await gatherStanding($, saved, pr)
+    if (await isPostWaived($, saved) || !(await isStillCurrent($, saved))) return
+    await say($, key, render(saved, standing))
+    handedOff = true
+  } finally {
+    if (!handedOff && key.resumeTarget?.isShared && !resumeQueued(key.resumeTarget) && (await getRun($))?.status !== 'running') {
+      await releaseLease($, key.root, key.branch)
+    }
+  }
+}
+
 /** Codex could not check a rebuttal or re-verify a fix: the merge is held, never ready on the agent's word alone (R36, R58). */
 async function holdPost($: Engine, run: Run, why: string): Promise<void> {
   const ids = (run.rechecks ?? []).join(', ') || 'the rebutted findings'
@@ -3136,16 +3233,9 @@ async function holdPost($: Engine, run: Run, why: string): Promise<void> {
   const what = isRebuttalOnly ? `check the rebuttal of ${ids} again` : `check ${ids} again`
   const nextStep = `run /pr-gate resume to have Codex ${what}, or fix ${ids} and push`
   await noteAttempt($, run, why)
-  await finish($, run.id, 'blocked', `${why}. Next: ${nextStep}`)
+  await finish($, run.id, 'blocked', `${why}. Next: ${nextStep}`, false, true)
   const saved = await updateRecord($, run.root, run.branch, one => ({ ...one, postStatus: 'blocked', message: why }), { isPure: true })
-  if (saved === undefined) return
-  // The whole standing, CI included (R79), as the report a round ends with lists it.
-  const pr = saved.pr === undefined ? undefined : { number: saved.pr, baseRefName: saved.base, headRefOid: saved.head }
-  const standing = pr === undefined ? undefined : await gatherStanding($, saved, pr)
-  if (await isPostWaived($, saved)) return
-  // A reset, stop or push while the standing was gathered supersedes this hold (gate G7-3).
-  if (!(await isStillCurrent($, saved))) return
-  await say($, saved, heldPrompt(saved, why, nextStep, standing))
+  await postReport($, run, saved, (rec, standing) => heldPrompt(rec, why, nextStep, standing))
 }
 
 /**
@@ -3257,7 +3347,7 @@ async function retryLower($: Engine, run: Run, why: string): Promise<void> {
   if (lower === undefined) {
     // The effort that timed out is the carry, not a higher start a re-review ran under: the next run starts no higher than it.
     await patch($, run.id, one => ({ ...one, carriedEffort: lowerOf(one.carriedEffort ?? one.effort, run.effort) }))
-    const ended = await finish($, run.id, 'error', `${why} Codex timed out at low effort, the lowest the gate uses.`, true)
+    const ended = await finish($, run.id, 'error', `${why} Codex timed out at low effort, the lowest the gate uses.`, true, true)
     if (ended !== null) await say($, ended, timeoutPrompt(ended, ended.message ?? why, false))
     return
   }
@@ -3290,8 +3380,35 @@ async function retryLower($: Engine, run: Run, why: string): Promise<void> {
 /** Codex completed a round in this lifecycle: it records its effort, and a pre-PR round from before 1.2.0, which has none, ran Codex too. */
 const hasCodexLooked = (rec: LifecycleRecord): boolean => rec.rounds.some(one => one.isCompleted && (one.effort !== undefined || one.phase === 'pre'))
 
+const continues = (current: Run | null, prior: Run): boolean =>
+  current?.status === 'running' && current.id === prior.id && current.round === prior.round && sameRecord(current, prior) &&
+  current.resumeTarget?.lifecycleId === prior.resumeTarget?.lifecycleId
+
+async function installRun($: Engine, run: Run, expected: LifecycleRecord, target?: ResumeTarget, prior?: Run): Promise<boolean> {
+  if (!target) {
+    await update($, runAtom, () => run)
+    return true
+  }
+  const key = prior ? { ...prior, headSha: target.head, resumeTarget: target } : { ...target, resumeTarget: target }
+  if (!(await boundary($, key))) return false
+  run.resumeTarget = target
+  let installed = false
+  await updateRecord($, target.root, target.branch, async one => {
+    if (!matchesResume(target, one) || one.postStatus !== expected.postStatus || JSON.stringify(one.findings) !== JSON.stringify(expected.findings)) return one
+    if (await isOwnedElsewhere($, target.root, target.branch)) return one
+    await update($, runAtom, current => {
+      if (prior ? !continues(current ?? null, prior) : current?.status === 'running') return current ?? null
+      installed = true
+      return run
+    })
+    return installed && one.postStatus !== undefined ? { ...one, postStatus: undefined } : one
+  })
+  if (!installed && prior && continues(await getRun($), prior)) await pauseResume($, key, 'the selected lifecycle changed')
+  return installed && await isRunning($, run.id)
+}
+
 /** Starts the round the controller chose, on the run in flight or a new one. */
-export async function startRound($: Engine, rec: LifecycleRecord, next: Extract<Next, { kind: 'round' }>): Promise<void> {
+export async function startRound($: Engine, rec: LifecycleRecord, next: Extract<Next, { kind: 'round' }>, target?: ResumeTarget, prior?: Run): Promise<void> {
   const now = await $.clock.now()
   const existing = await getRun($)
   const isOn = existing !== null && existing.status === 'running'
@@ -3348,7 +3465,7 @@ export async function startRound($: Engine, rec: LifecycleRecord, next: Extract<
     activeMs: 0,
     waitMs: 0,
   }
-  await update($, runAtom, () => run)
+  if (!(await installRun($, run, rec, target, prior))) return
   await update($, tickAtom, () => now)
   isLive = true
   startTicker($)
@@ -3358,10 +3475,10 @@ export async function startRound($: Engine, rec: LifecycleRecord, next: Extract<
 }
 
 /** Re-opens triage on the same head for findings a post-PR block left to the agent (R37). It records no round. */
-async function startAnswer($: Engine, rec: LifecycleRecord, ids: readonly string[], why: string): Promise<void> {
+async function startAnswer($: Engine, rec: LifecycleRecord, ids: readonly string[], why: string, target?: ResumeTarget): Promise<void> {
   const now = await $.clock.now()
   const run = answerRun(rec, ids, now, (await configFor($, rec.root, rec.base)).config)
-  await update($, runAtom, () => run)
+  if (!(await installRun($, run, rec, target))) return
   await update($, tickAtom, () => now)
   isLive = true
   startTicker($)
@@ -3424,10 +3541,10 @@ async function startFixAnswer($: Engine, rec: LifecycleRecord, ids: readonly str
 }
 
 /** Codex checks rebuttals it never ruled on, on the same head, as an answer run: no round, no allowance (R39). */
-async function startRecheck($: Engine, rec: LifecycleRecord, ids: readonly string[]): Promise<void> {
+async function startRecheck($: Engine, rec: LifecycleRecord, ids: readonly string[], target?: ResumeTarget): Promise<void> {
   const now = await $.clock.now()
   const run = answerRun(rec, ids, now, (await configFor($, rec.root, rec.base)).config)
-  await update($, runAtom, () => run)
+  if (!(await installRun($, run, rec, target))) return
   await update($, tickAtom, () => now)
   isLive = true
   startTicker($)
@@ -3486,6 +3603,13 @@ export function answerRun(rec: LifecycleRecord, ids: readonly string[], now: num
   return run
 }
 
+async function continueRound($: Engine, run: Run, head: string): Promise<void> {
+  if (!run.resumeTarget) return advance($, run.root, run.branch)
+  const target = { ...run.resumeTarget, head }
+  if (!(await boundary($, { ...run, headSha: head, resumeTarget: target }))) return
+  await advance($, run.root, run.branch, target, 0, run)
+}
+
 /** The round in flight ended, complete or not: append it to the record, then let the controller choose. */
 async function endRound($: Engine, run: Run, isCompleted: boolean, outstanding?: string): Promise<void> {
   // A run stopped or waived while this step awaited git or gh records nothing more and decides nothing (finding 29, R80).
@@ -3506,7 +3630,7 @@ async function endRound($: Engine, run: Run, isCompleted: boolean, outstanding?:
     try {
       await updateRecord($, run.root, run.branch, async rec => {
         // Read again under the record's lock: a stop or waiver given while this step awaited writes nothing (gate R3-3).
-        if (!(await isRunning($, run.id))) {
+        if (!(await isRunning($, run.id)) || (run.resumeTarget && !matchesResume(run.resumeTarget, rec))) {
           isGone = true
           return rec
         }
@@ -3518,7 +3642,7 @@ async function endRound($: Engine, run: Run, isCompleted: boolean, outstanding?:
       throw error
     }
     // A stop given after the write, before the controller reads the record, decides nothing more (gate R3-3).
-    if (isCompleted && !isGone && (await isRunning($, run.id))) await advance($, run.root, run.branch)
+    if (isCompleted && !isGone && (await isRunning($, run.id))) await continueRound($, run, endHead)
     return
   }
   const current = run.findings.filter(one => raisedIn(one, run.round))
@@ -3557,7 +3681,7 @@ async function endRound($: Engine, run: Run, isCompleted: boolean, outstanding?:
   try {
     await updateRecord($, run.root, run.branch, async rec => {
       // Read again under the record's lock: a stop or waiver given while this step awaited the clock or git records no round (gate R3-3).
-      if (!(await isRunning($, run.id))) {
+      if (!(await isRunning($, run.id)) || (run.resumeTarget && !matchesResume(run.resumeTarget, rec))) {
         isGone = true
         return rec
       }
@@ -3590,7 +3714,7 @@ async function endRound($: Engine, run: Run, isCompleted: boolean, outstanding?:
     throw error
   }
   // A stop given after the write, before the controller reads the record, decides nothing more (gate R3-3).
-  if (isCompleted && !isGone && (await isRunning($, run.id))) await advance($, run.root, run.branch)
+  if (isCompleted && !isGone && (await isRunning($, run.id))) await continueRound($, run, endHead)
 }
 
 /** The effort and Codex model a round ran at (R69), when Codex ran in it: what the reviewers reported, else what the gate named. */
@@ -3637,9 +3761,12 @@ export const hasSecurityBlocker = (rec: LifecycleRecord): boolean => [...unresol
  * /pr-gate or resume, which alone re-opens a pre-PR fix step on the same head (R63); a held create or a grant does not. `pass`: 1 when
  * a filing pass cut short by a waiver re-entered it (final review I1); it re-enters at most once, then decides on what it has.
  */
-export async function advance($: Engine, root: string, branch: string, isResume = false, pass = 0): Promise<void> {
+export async function advance($: Engine, root: string, branch: string, isResume: boolean | ResumeTarget = false, pass = 0, prior?: Run): Promise<void> {
+  const target = typeof isResume === 'object' ? isResume : undefined
+  const key = { root, branch, resumeTarget: target }
   let rec = await loadRecord($, root, branch)
-  if (rec === undefined) return
+  if (rec === undefined || (target && !matchesResume(target, rec))) return
+  if (prior && !continues(await getRun($), prior)) return
   // Every prompt the controller sends (open the PR, ready, held) comes from here: none while another session holds the record (#13).
   if (!(await isStillMine($, { root, branch }))) return
   // A post waiver covering this head ends review work for it (R80): checked before any branch that starts triage, a recheck or a round
@@ -3660,7 +3787,7 @@ export async function advance($: Engine, root: string, branch: string, isResume 
     }
     const standing = await gatherStanding($, rec, { number: rec.pr, baseRefName: tip?.base ?? rec.base, headRefOid: at })
     if (!(await isStillCurrent($, rec))) return
-    await say($, rec, `pr-gate: the person's post waiver covers PR #${rec.pr} at ${at.slice(0, 7)}.\n\n${holdText(standing)}`)
+    await say($, key, `pr-gate: the person's post waiver covers PR #${rec.pr} at ${at.slice(0, 7)}.\n\n${holdText(standing)}`)
     return
   }
   // The waiver covers the checkout's head, but the PR moved past it: no review or waiver covers the PR's head yet.
@@ -3668,7 +3795,7 @@ export async function advance($: Engine, root: string, branch: string, isResume 
   if (rec.pr !== undefined && at !== recHead && posts.some(one => one.head === recHead)) {
     await say(
       $,
-      rec,
+      key,
       `pr-gate: the person's post waiver covers PR #${rec.pr} at ${rec.head.slice(0, 7)}, but the PR head is now ${at.slice(0, 7)}, ` +
         `which no review or waiver covers. The local checkout ${rec.head.slice(0, 7)} is not the PR head: pull (or push), then run /pr-gate resume.`,
     )
@@ -3676,17 +3803,18 @@ export async function advance($: Engine, root: string, branch: string, isResume 
   }
   // Where the review can do no more, the gate first adds a round for a late blocker, else files an issue for each held finding but
   // security; it then decides again from what it wrote (R92).
-  const filed = await fileIssues($, rec)
+  const driver = target && { ...key, id: prior?.id }
+  const filed = await fileIssues($, rec, undefined, driver)
   if (filed === undefined) return
   // A waiver given while the pass ran cut it short: a grant refused, or issues left unfiled. Neither the waive command (a run is going)
   // nor anything else runs the pass again, so the controller re-enters once from the top, where a post waiver is read too (final
   // review I1). A second cut decides on what it has: blocked or exhausted with its resume line, so the run never waits on no one.
-  if (pass === 0 && filed.waivers.length !== rec.waivers.length) return advance($, root, branch, isResume, pass + 1)
+  if (pass === 0 && filed.waivers.length !== rec.waivers.length) return advance($, root, branch, isResume, pass + 1, prior)
   rec = filed
   const next = decideNext(rec)
   // Each write checks its decision again on the read taken under the record's lock (F5); a record changed since this read is
   // decided afresh instead of written from a stale decision.
-  const isStill = (one: LifecycleRecord): boolean => JSON.stringify(decideNext(one)) === JSON.stringify(next)
+  const isStill = (one: LifecycleRecord): boolean => (!target || matchesResume(target, one)) && JSON.stringify(decideNext(one)) === JSON.stringify(next)
   let isStale = false
   const ifStill = (write: (one: LifecycleRecord) => LifecycleRecord) => (one: LifecycleRecord): LifecycleRecord => {
     if (isStill(one)) return write(one)
@@ -3695,17 +3823,21 @@ export async function advance($: Engine, root: string, branch: string, isResume 
   }
   // A ready record the controller no longer finds ready is back in post-PR review.
   if (next.kind !== 'ready' && rec.phase === 'ready') {
-    await updateRecord($, root, branch, one => (one.phase === 'ready' && decideNext(one).kind !== 'ready' ? { ...one, phase: 'post' } : one), { isPure: true })
+    const demote = (one: LifecycleRecord): LifecycleRecord =>
+      one.phase === 'ready' && decideNext(one).kind !== 'ready' ? { ...one, phase: 'post' } : one
+    await updateRecord($, root, branch, target ? ifStill(demote) : demote, { isPure: true })
+    if (isStale) return advance($, root, branch, isResume, pass, prior)
   }
   const run = await getRun($)
+  if (prior && !continues(run, prior)) return
   const id = run !== null && run.status === 'running' ? run.id : undefined
   if (next.kind === 'round') {
-    await startRound($, rec, next)
+    await startRound($, rec, next, target, prior)
     return
   }
   if (next.kind === 'open-pr') {
     const saved = await updateRecord($, root, branch, ifStill(one => ({ ...one, preStatus: next.status, preHead: one.head })), { isPure: true })
-    if (isStale) return advance($, root, branch, isResume, pass)
+    if (isStale) return advance($, root, branch, isResume, pass, prior)
     const seen = saved ?? rec
     const hasSecurity = hasSecurityBlocker(seen)
     // The base's own setting, if it has one (R67).
@@ -3738,17 +3870,17 @@ export async function advance($: Engine, root: string, branch: string, isResume 
     // A resume of a ready lifecycle reads GitHub again: feedback that arrived since is triaged before it is ready again (R76).
     const late = isResume && id === undefined ? await untriagedFeedback($, rec) : undefined
     if (late !== undefined && late.length > 0) {
-      await startLateTriage($, rec)
+      await startLateTriage($, rec, target)
       return
     }
     // Read before the currency check below, so no await sits between that check and the say.
     const method = (await configFor($, rec.root, rec.base)).config.mergeMethod
     const saved = await updateRecord($, root, branch, ifStill(one => ({ ...one, phase: 'ready', postStatus: undefined, message: undefined })), { isPure: true })
-    if (isStale) return advance($, root, branch, isResume, pass)
+    if (isStale) return advance($, root, branch, isResume, pass, prior)
     const at = (saved ?? rec).head.slice(0, 7)
-    if (id !== undefined) await finish($, id, 'passed', `Lifecycle review complete at ${at}: no review finding holds the merge.`)
+    if (id !== undefined) await finish($, id, 'passed', `Lifecycle review complete at ${at}: no review finding holds the merge.`, false, saved !== undefined)
     else if (saved !== undefined) await logEvent($, root, branch, 'end', `ready to merge at ${at}`)
-    if (saved !== undefined) await say($, saved, readyPrompt(saved, method))
+    if (saved !== undefined) await say($, key, readyPrompt(saved, method))
     // A ready record has no run to poll GitHub: the merge watcher sees a merge on the website (spec §5.13.3).
     startWatcher($, root)
     return
@@ -3761,12 +3893,12 @@ export async function advance($: Engine, root: string, branch: string, isResume 
   }
   // A resume of a post-PR block the agent can answer on the same head re-opens triage for it: no round, no allowance (R37).
   if (!isPre && id === undefined && next.kind === 'blocked' && (next.answer ?? []).length > 0) {
-    await startAnswer($, rec, next.answer ?? [], next.why)
+    await startAnswer($, rec, next.answer ?? [], next.why, target)
     return
   }
   // A rebuttal Codex never ruled on: Codex checks it on this head, using no round (R39).
   if (!isPre && id === undefined && next.kind === 'blocked' && (next.recheck ?? []).length > 0) {
-    await startRecheck($, rec, next.recheck ?? [])
+    await startRecheck($, rec, next.recheck ?? [], target)
     return
   }
   // Only the post-PR side waits on the person's decision; the run itself ends blocked.
@@ -3778,21 +3910,15 @@ export async function advance($: Engine, root: string, branch: string, isResume 
     ifStill(one => (isPre ? { ...one, preStatus: runStatus, preHead: one.head, message: next.why } : { ...one, postStatus: next.kind, message: next.why })),
     { isPure: true },
   )
-  if (isStale) return advance($, root, branch, isResume, pass)
-  if (id !== undefined) await finish($, id, runStatus, `${next.why}. Next: ${next.nextStep}`)
+  if (isStale) return advance($, root, branch, isResume, pass, prior)
+  if (id !== undefined) await finish($, id, runStatus, `${next.why}. Next: ${next.nextStep}`, false, saved !== undefined)
   if (saved === undefined) return
   // Before the PR: only the round that just ended says so; a rerun on the same record says nothing new.
   if (isPre) {
     if (id !== undefined) await say($, saved, heldPrompt(saved, next.why, next.nextStep))
     return
   }
-  const pr = saved.pr === undefined ? undefined : { number: saved.pr, baseRefName: saved.base, headRefOid: saved.head }
-  const standing = pr === undefined ? undefined : await gatherStanding($, saved, pr)
-  // A post waiver given while the standing was gathered covers this head: no hold after it (final review M1, R80).
-  if (await isPostWaived($, saved)) return
-  // So does a reset, a stop or a push in that time: the report is for a lifecycle that has moved on (gate G7-3).
-  if (!(await isStillCurrent($, saved))) return
-  await say($, saved, reportPrompt(saved, next, standing))
+  await postReport($, key, saved, (record, standing) => reportPrompt(record, next, standing))
 }
 
 /** The colour of each severity label the gate makes on an issue's repository (R85, R92). */
@@ -3876,6 +4002,7 @@ async function fileTicket(
   t: TicketItem,
   pr: number | undefined,
   slug?: string,
+  driver?: RecordKey,
 ): Promise<{ key: string; isFound: boolean; error?: undefined } | { error: string }> {
   const summary = t.title.slice(0, SUMMARY_MAX)
   if (t.isRetry) {
@@ -3910,6 +4037,7 @@ async function fileTicket(
     } catch (e) {
       return { error: `${WRITE_FAILED} to ${path}: ${e instanceof Error ? e.message : String(e)}`.slice(0, 200) }
     }
+    if (driver && !(await boundary($, driver))) throw new StoodDown()
     const made = await acli($, root, [
       'jira', 'workitem', 'create', '--project', project, '--type', 'Bug', '--summary', summary, '--description-file', path, '--label', `security,severity-${t.peak}`, '--json',
     ])
@@ -3943,7 +4071,7 @@ type Filed = {
  * meanwhile ends the filing too, and the record with it goes back to the caller, which runs the pass once more from the top (final
  * review I1). Never through a PR-create command line (spec §5.9).
  */
-export async function fileIssues($: Engine, rec: LifecycleRecord, merged?: MergeKind): Promise<LifecycleRecord | undefined> {
+export async function fileIssues($: Engine, rec: LifecycleRecord, merged?: MergeKind, driver?: RecordKey): Promise<LifecycleRecord | undefined> {
   // One filing pass per branch at a time in this process (a pass run again after a waiver can meet the waive command's or a session
   // start's own pass): a second one files nothing and decides nothing, so no issue is posted twice; the first one's caller decides.
   const key = `${rec.root}\0${rec.branch}`
@@ -3951,8 +4079,8 @@ export async function fileIssues($: Engine, rec: LifecycleRecord, merged?: Merge
   filing.add(key)
   try {
     // The filing ledger is settled first for each issue it still lacks (spec §7, §8): the pass then works from the record it left.
-    const ready = await settleOwed($, rec)
-    return ready === undefined ? undefined : await fileOnce($, ready, merged)
+    const ready = await settleOwed($, rec, driver)
+    return ready === undefined ? undefined : await fileOnce($, ready, merged, driver)
   } catch (error) {
     // A boundary this session lost (Task 8): it stood down, and decides nothing for the pass. A save the shared store would not take
     // stands down the same way (a 423, a moved record), or, a plain stale one, ends the pass for the next to run again (spec §14).
@@ -4032,7 +4160,7 @@ async function withLifecycleId($: Engine, rec: LifecycleRecord): Promise<WithId 
   return id === undefined ? undefined : { ...rec, lifecycleId: id }
 }
 
-async function fileOnce($: Engine, given: LifecycleRecord, merged: MergeKind | undefined): Promise<LifecycleRecord | undefined> {
+async function fileOnce($: Engine, given: LifecycleRecord, merged: MergeKind | undefined, driver?: RecordKey): Promise<LifecycleRecord | undefined> {
   if ((given.phase === 'pre' && merged === undefined) || given.pr === undefined) return given
   const rec = await withLifecycleId($, given)
   if (rec === undefined) return undefined
@@ -4042,7 +4170,8 @@ async function fileOnce($: Engine, given: LifecycleRecord, merged: MergeKind | u
   if (plan.kind === 'none') return rec
   // A reset, a fresh lifecycle or a stop since this pass began ends it (gate G7-8, R8-2): checked before each issue and
   // after its gh calls, so nothing more is filed and no log line lands in another lifecycle's log.
-  const isMoved = (latest: LifecycleRecord | undefined): boolean => isMovedFrom(rec, latest)
+  const isMoved = (latest: LifecycleRecord | undefined): boolean =>
+    isMovedFrom(rec, latest) || (driver?.resumeTarget !== undefined && !matchesResume(driver.resumeTarget, latest))
   // A waiver given while a round runs leaves the deciding to that round (the waive command does not advance it): the pass files
   // nothing more and hands back the record with the waiver, which the caller decides, so the run never waits on no one.
   const isWaived = (latest: LifecycleRecord): boolean => latest.waivers.length !== rec.waivers.length
@@ -4094,7 +4223,7 @@ async function fileOnce($: Engine, given: LifecycleRecord, merged: MergeKind | u
   }
   // An action boundary before each gh write (Task 8): a session that lost the lease has stood down, and the pass ends there.
   const ghWrite = async (args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> => {
-    if (!(await boundary($, rec))) throw new StoodDown()
+    if (!(await boundary($, driver ?? rec))) throw new StoodDown()
     return gh(args)
   }
   const failure = (got: { exitCode: number; stderr: string }): string => (got.stderr.trim() || `gh exited ${got.exitCode}`).slice(0, 200)
@@ -4153,7 +4282,7 @@ async function fileOnce($: Engine, given: LifecycleRecord, merged: MergeKind | u
     const ledger: Ledgered =
       item.reuse !== undefined || was === undefined
         ? { kind: 'local', isOwed: false }
-        : await ledgerOf($, rec, was, { repo, gh, title: item.title, label, stepTimeoutMs: c.stepTimeoutMs, isAdvancing: true })
+        : await ledgerOf($, rec, was, { repo, gh, title: item.title, label, stepTimeoutMs: c.stepTimeoutMs, isAdvancing: true, driver })
     // A fresh claim left with no POST stays claimed: one line names its key, so an admin knows a fileDelete is safe (spec §7). A
     // lifecycle that moved, or was reset or replaced, gets no line in another lifecycle's log (gate G7-8): the person is told in a toast.
     const left = async (why: string): Promise<void> => {
@@ -4213,6 +4342,7 @@ async function fileOnce($: Engine, given: LifecycleRecord, merged: MergeKind | u
     } else {
       // Saved before the POST (wave 2b gate R1-10): a crash before its answer is saved leaves an issueError, so the next pass reads the
       // list first and never files the issue twice. The answer's save below replaces it.
+      if (driver && !(await boundary($, driver))) throw new StoodDown()
       const sent = await markSent($, rec, item.id, 'issueError', ISSUE_SENT)
       // The claim is left on these exits too (final review, Task 9): its line is what tells an admin a fileDelete is safe.
       // An archived lifecycle is still this one, so its log keeps the line (final review N6); a replaced one gets a toast.
@@ -4261,8 +4391,8 @@ async function fileOnce($: Engine, given: LifecycleRecord, merged: MergeKind | u
     // Saved before acli files it (wave 2b gate R1-10): a crash before the answer is saved makes the next pass search Jira first.
     if ((await markSent($, rec, t.id, 'jiraError', TICKET_SENT, t.title.slice(0, SUMMARY_MAX))) !== 'sent') return undefined
     // An action boundary before acli files (Task 8 review): a security-only pass crosses one too.
-    if (!(await boundary($, rec))) throw new StoodDown()
-    const got = await fileTicket($, rec.root, project, t, rec.pr, rec.slug)
+    if (!(await boundary($, driver ?? rec))) throw new StoodDown()
+    const got = await fileTicket($, rec.root, project, t, rec.pr, rec.slug, driver)
     const said =
       got.error === undefined
         ? `${t.id}: ${got.isFound ? `found Jira ${got.key}, filed by an answer acli lost` : `filed Jira ${got.key}`} (security, severity-${t.peak})`
@@ -4438,13 +4568,16 @@ async function ledgerOf(
   $: Engine,
   rec: WithId,
   f: Finding,
-  at: { repo: string; gh: Gh; title: string; label: string; stepTimeoutMs: number; saved?: number; exclude?: number; isAdvancing?: boolean },
+  at: {
+    repo: string; gh: Gh; title: string; label: string; stepTimeoutMs: number; saved?: number; exclude?: number; isAdvancing?: boolean; driver?: RecordKey
+  },
 ): Promise<Ledgered> {
   // A record not on the relay keeps the local path, and no filing secret is made for it.
   if ((await loadRecord($, rec.root, rec.branch))?.relayRev === undefined) return { kind: 'local', isOwed: false }
   const secret = await filingSecret($, rec.root, rec.lifecycleId)
   if (secret === undefined) return { kind: 'local', isOwed: false }
   const key = ledgerKey(rec, f)
+  if (at.driver && !(await boundary($, at.driver))) throw new StoodDown()
   const claim = await ledgerCall($, rec.root, rec.branch, { op: 'fileClaim', key, secret })
   if (claim === undefined) return { kind: 'local', isOwed: false }
   if ('down' in claim) return { kind: 'local', isOwed: true }
@@ -4498,7 +4631,7 @@ async function ledgerOf(
   // Adopted only once the relay's own stale age has passed too: before it, `fileAdopt` is refused and the issue is used locally.
   if (age < Math.max(at.stepTimeoutMs, ADOPT_STALE_MS)) return { kind: 'found', issue: found, others, isOwed: true, how: "another checkout's claim, still young, is left to it" }
   // A stale claim whose issue the search found: adopted by the lease's holder, at an action boundary (PR #51 review G1-2).
-  if (!(await boundary($, rec))) throw new StoodDown()
+  if (!(await boundary($, at.driver ?? rec))) throw new StoodDown()
   const lease = await leaseSecret($)
   const adopt = lease === undefined ? undefined : await ledgerCall($, rec.root, rec.branch, { op: 'fileAdopt', key, result: ledgerResult(at.repo, found.number), secret: lease })
   const isAdopted = adopt !== undefined && 'status' in adopt && adopt.status === 200
@@ -4515,7 +4648,7 @@ const othersLine = (repo: string, others: readonly number[]): string =>
  * marked issue is the one kept, and the record moves to it; the others are logged for the person to close. A relay still down, or
  * a claim still young, leaves the finding owed. Undefined when the lifecycle was reset or replaced meanwhile.
  */
-async function settleOwed($: Engine, given: LifecycleRecord): Promise<LifecycleRecord | undefined> {
+async function settleOwed($: Engine, given: LifecycleRecord, driver?: RecordKey): Promise<LifecycleRecord | undefined> {
   const owed = given.findings.filter(f => f.isFilingOwed === true && f.isSecurity !== true && f.followUp !== undefined)
   if (owed.length === 0 || given.slug === undefined) return given
   const rec = await withLifecycleId($, given)
@@ -4530,7 +4663,7 @@ async function settleOwed($: Engine, given: LifecycleRecord): Promise<LifecycleR
     }
   }
   const ghWrite: Gh = async args => {
-    if (!(await boundary($, rec))) throw new StoodDown()
+    if (!(await boundary($, driver ?? rec))) throw new StoodDown()
     return gh(args)
   }
   for (const f of owed) {
@@ -4541,7 +4674,7 @@ async function settleOwed($: Engine, given: LifecycleRecord): Promise<LifecycleR
     const mine = saved?.repo === repo ? { saved: saved.number } : {}
     // A refile made while the relay was down, after the ledger's issue closed (final review I2): the done attempt's issue is no longer
     // open, so the next attempt is claimed and finished with the refile's marked issue, never the closed one taken back.
-    const ledger = await ledgerOf($, rec, f, { repo, gh, title, label, stepTimeoutMs: c.stepTimeoutMs, ...mine, isAdvancing: true })
+    const ledger = await ledgerOf($, rec, f, { repo, gh, title, label, stepTimeoutMs: c.stepTimeoutMs, ...mine, isAdvancing: true, driver })
     if (ledger.kind !== 'found') continue
     const advanced = ledger.fileAttempt !== undefined ? { fileAttempt: ledger.fileAttempt } : {}
     const n = ledger.issue.number
@@ -4586,10 +4719,10 @@ export type MergeCheck = { moved: true } | { moved?: undefined; failed: string[]
  * change, and after the last read, the record is read afresh: one reset or replaced since ends the check with `moved` (A6).
  * Never through a PR-create command line (spec §5.9).
  */
-export async function checkIssuesAfterMerge($: Engine, given: LifecycleRecord): Promise<MergeCheck> {
+export async function checkIssuesAfterMerge($: Engine, given: LifecycleRecord, driver?: RecordKey): Promise<MergeCheck> {
   try {
-    const ready = await settleOwed($, given)
-    return ready === undefined ? { moved: true } : await checkOnce($, ready)
+    const ready = await settleOwed($, given, driver)
+    return ready === undefined ? { moved: true } : await checkOnce($, ready, driver)
   } catch (error) {
     // A boundary this session lost (Task 8): it stood down, and the caller writes, says and archives nothing, as for a move.
     if (error instanceof StoodDown || isKeptBy(error) || (await isStoodDownBy($, given, error))) return { moved: true }
@@ -4597,7 +4730,7 @@ export async function checkIssuesAfterMerge($: Engine, given: LifecycleRecord): 
   }
 }
 
-async function checkOnce($: Engine, given: LifecycleRecord): Promise<MergeCheck> {
+async function checkOnce($: Engine, given: LifecycleRecord, driver?: RecordKey): Promise<MergeCheck> {
   const rec = await withLifecycleId($, given)
   if (rec === undefined) return { moved: true }
   const failed: string[] = []
@@ -4628,7 +4761,7 @@ async function checkOnce($: Engine, given: LifecycleRecord): Promise<MergeCheck>
   }
   // An action boundary before each gh write (Task 8): a session that lost the lease has stood down, and the pass ends there.
   const ghWrite = async (args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> => {
-    if (!(await boundary($, rec))) throw new StoodDown()
+    if (!(await boundary($, driver ?? rec))) throw new StoodDown()
     return gh(args)
   }
   const words = (got: { exitCode: number; stderr: string }): string => (got.stderr.trim() || `gh exited ${got.exitCode}`).slice(0, 200)
@@ -4767,7 +4900,7 @@ async function checkOnce($: Engine, given: LifecycleRecord): Promise<MergeCheck>
     const isRetry = f.issueError !== undefined || f.isIssueSent === true
     const ahead: Finding = isRetry ? f : { ...f, fileAttempt: (f.fileAttempt ?? 0) + 1 }
     const exclude = ref.repo === rec.slug ? { exclude: ref.number } : {}
-    const ledger = await ledgerOf($, rec, ahead, { repo: rec.slug, gh, title, label, stepTimeoutMs: c.stepTimeoutMs, ...exclude })
+    const ledger = await ledgerOf($, rec, ahead, { repo: rec.slug, gh, title, label, stepTimeoutMs: c.stepTimeoutMs, ...exclude, driver })
     if (ledger.kind !== 'local' && (await isMoved())) return { moved: true }
     // The finding as this refile writes it: with the advanced attempt only where the ledger is used.
     const g: Finding = ledger.kind === 'local' ? f : ahead
@@ -4878,8 +5011,8 @@ async function checkOnce($: Engine, given: LifecycleRecord): Promise<MergeCheck>
     const summary = title.slice(0, SUMMARY_MAX)
     const marked: Finding = again.sent.includes(summary) ? f : { ...f, jiraSummaries: [...again.sent, summary] }
     if (marked !== f && (await keep(marked))) return { moved: true }
-    if (!(await boundary($, rec))) throw new StoodDown()
-    const got = await fileTicket($, rec.root, project, again, rec.pr, rec.slug)
+    if (!(await boundary($, driver ?? rec))) throw new StoodDown()
+    const got = await fileTicket($, rec.root, project, again, rec.pr, rec.slug, driver)
     if (got.error !== undefined) {
       if (await keep({ ...marked, jiraError: got.error })) return { moved: true }
       failed.push(`${f.id} (Jira ${key} is gone; filing it again: ${got.error})`)
@@ -5253,8 +5386,11 @@ export async function onAnswer($: Engine, agentId: string | undefined, answer: s
   const isMine = (one: Pending): boolean =>
     one.isMain === true ? isTurnOf(one, agentId, turnId) : one.agentId !== undefined ? one.agentId === agentId : named === one.step
   if (!run.pending.some(isMine)) return
+  if (run.resumeTarget && !matchesResume(run.resumeTarget, await loadRecord($, run.root, run.branch))) {
+    return pauseResume($, run, 'the selected lifecycle changed')
+  }
   // A result that lands after another session took the record over is not this session's to act on (#13).
-  if (!(await isStillMine($, run))) return
+  if (!(await (run.resumeTarget?.isShared ? confirmOwner($, run) : isStillMine($, run)))) return
   if (reason === 'aborted') {
     await finish($, run.id, 'stopped', `The ${run.phase} step was interrupted.`)
     return
@@ -5273,4 +5409,3 @@ export async function onAnswer($: Engine, agentId: string | undefined, answer: s
   else if (after.phase === 'verify') await afterVerify($, after)
   else if (after.phase === 'triage') await afterTriage($, after)
 }
-

@@ -9,7 +9,7 @@ import type { LifecycleRecord } from '../types'
 
 const recordOf = (w: World): LifecycleRecord => w.stored('lifecycle:/repo:feat/x') as LifecycleRecord
 
-function worktrees($: Parameters<TestBody>[0], on: Parameters<typeof world>[0]) {
+function worktrees($: Parameters<TestBody>[0], on: Parameters<typeof world>[0], stopped = true) {
   const w = world(on)
   const a: LifecycleRecord = {
     ...newRecord({ root: '/a', branch: 'feature/a', base: 'main', head: 'H1', tier: 'standard', tierWhy: 'x', lane: 'full', allowance: 2, at: 1 }),
@@ -24,8 +24,384 @@ function worktrees($: Parameters<TestBody>[0], on: Parameters<typeof world>[0]) 
   put(b)
   put(a)
   Object.assign(w.git, { origin: 'https://github.com/Example/App.git', toplevel: b.root, branch: b.branch, head: b.head, worktrees: ['/b', '/a'], commands: [] })
-  on('state.get', RUN, () => ({ value: { value: { root: a.root, branch: a.branch, headSha: a.head, status: 'stopped', round: 2 } } } as never))
+  if (stopped) on('state.get', RUN, () => ({ value: { value: { root: a.root, branch: a.branch, headSha: a.head, status: 'stopped', round: 2 } } } as never))
   return { a, b, put, read: inspect($, w), w }
+}
+
+function resumeWorld($: Parameters<TestBody>[0], on: Parameters<typeof world>[0]) {
+  const { a, b, put, w } = worktrees($, on, false)
+  a.rounds = [roundOf({ evidence: [{ source: 'github', reviewer: 'bot', head: 'previous', isComplete: true }] })]
+  a.findings = [{
+    id: 'R1-1', round: 1, source: 'codex-review', reviewer: 'codex', severity: 'P2', status: 'verified-fixed',
+    title: 'prior finding', history: [], headSeen: 'previous', fileAttempt: 2,
+  }]
+  a.processed = ['seen']
+  put(a)
+  w.git.checkouts = { '/a': a, '/b': b }
+  w.git.roster = '{"checks":[],"waitCapMinutes":1}'
+  Object.assign(w.gh, { hasPr: true, repo: a.slug, pr: a.pr, base: a.base, headRef: a.branch, prHead: a.head })
+  const enter = async (rec: LifecycleRecord, isInteractive = true) => {
+    w.clearState()
+    w.sessionId = `session-${rec.root}`
+    Object.assign(w.git, { toplevel: rec.root, branch: rec.branch, head: rec.head })
+    await $.session.start({ cwd: rec.root, surface: 'terminal', isInteractive } as never)
+    w.git.paths = []
+  }
+  const resume = async (args = 'resume #41') => {
+    const reply = await $.command.run({ command: 'pr-gate', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 120 } })
+    return String((reply as { text: string }).text)
+  }
+  return { a, b, put, w, enter, resume }
+}
+
+test('resume #41 hands B off without writes, then a session in A continues L1 once with its one remaining round', async ($, on) => {
+  const { a, b, w, enter, resume } = resumeWorld($, on)
+  await enter(b)
+  const before = JSON.stringify([...w.store])
+  const text = await resume()
+  expect(text).toContain('example/app #41')
+  expect(text).toContain('feature/a')
+  expect(text).toContain('H1')
+  expect(text).toContain('session in /a')
+  expect(text).toContain('/pr-gate resume #41')
+  expect(text).not.toContain('private details')
+  await w.clock.advance(2000)
+  expect(JSON.stringify([...w.store])).toBe(before)
+  expect([w.git.fetches, w.prompts, w.spawned, w.written]).toEqual([[], [], [], []])
+  const allowed = /git (remote get-url|rev-parse|worktree list|show refs|--no-optional-locks status)|gh pr view 41 /
+  expect(w.git.paths?.filter(line => !allowed.test(line))).toEqual([])
+  await enter(a)
+  const reply = await resume()
+  expect(reply).toContain('Lifecycle resumed for feature/a')
+  expect(reply).toContain('1 of 2 review rounds left')
+  expect(w.run).toMatchObject({ root: '/a', cwd: '/a', branch: a.branch, headSha: a.head, round: 2, phase: 'collect', status: 'running' })
+  const seen = w.stored(recordKey(a.root, a.branch)) as LifecycleRecord
+  expect(seen).toMatchObject({ lifecycleId: 'L1', rounds: a.rounds, allowance: 2, processed: a.processed, findings: a.findings })
+  expect(seen.log?.filter(line => line.kind === 'person').map(line => line.text)).toEqual([`/pr-gate resume #41 → ${reply.replace(/^\/pr-gate: /, '')}`])
+  const started = JSON.stringify([...w.store])
+  expect(await resume()).toContain('already running')
+  expect(JSON.stringify([...w.store])).toBe(started)
+  expect(w.git.paths?.filter(line => !line.startsWith('/a:') && !line.startsWith('/b: git remote get-url'))).toEqual([])
+  expect(w.stored(recordKey(b.root, b.branch))).toEqual(b)
+})
+
+test('a fresh session in A dispatches the resumed second review in A only', async ($, on) => {
+  const { a, b, w, enter, resume } = resumeWorld($, on)
+  await enter(a)
+  await resume()
+  await w.clock.advance(90_000)
+  expect(w.git.paths?.filter(line => line.endsWith(': spawn'))).toEqual(['/a: spawn'])
+  expect(w.run).toMatchObject({ round: 2, phase: 'review', headSha: a.head })
+  expect(w.git.paths?.filter(line => !line.startsWith('/a:') && !line.startsWith('/b: git remote get-url'))).toEqual([])
+  expect(w.stored(recordKey(b.root, b.branch))).toEqual(b)
+})
+
+for (const change of ['checkout', 'lifecycle']) {
+  test(`a targeted reviewer PASS cannot act on a changed ${change}`, async ($, on) => {
+    const { a, b, w, enter, resume, put } = resumeWorld($, on)
+    await enter(a)
+    await resume()
+    await w.clock.advance(90_000)
+    expect(w.run?.phase).toBe('review')
+    const replacement = { ...a, lifecycleId: 'new', pr: 53 }
+    if (change === 'checkout') Object.assign(w.git, { toplevel: b.root, branch: b.branch, head: b.head })
+    else put(replacement)
+    await done($, turn(review('r2-review', 'PASS'), 'agent-1'))
+    await w.clock.advance(2000)
+    expect(w.prompts).toEqual([])
+    expect(w.run?.status).not.toBe('running')
+    if (change === 'lifecycle') expect(w.stored(recordKey(a.root, a.branch))).toEqual(replacement)
+    expect(w.stored(recordKey(b.root, b.branch))).toEqual(b)
+  })
+}
+
+async function resumeToTriage($: Parameters<TestBody>[0], on: Parameters<typeof world>[0]) {
+  const fixture = resumeWorld($, on)
+  const { a, w, enter, resume } = fixture
+  w.git.roster = '{"reviewers":["claude[bot]"],"checks":[]}'
+  w.gh.reviews = [{ id: 5, user: { login: 'claude[bot]' }, state: 'COMMENTED', body: '', commit_id: a.head, submitted_at: '1970-01-01T00:00:15Z' }]
+  w.gh.comments = [{
+    id: 11, user: { login: 'claude[bot]' }, body: '**P2** close the file', path: 'src/app.ts', line: 3, commit_id: a.head, created_at: '1970-01-01T00:00:15Z',
+  }]
+  await enter(a)
+  await resume()
+  await w.clock.advance(30_000)
+  expect(w.prompts.at(-1)).toContain('G2-1')
+  return fixture
+}
+
+const fixedInA = () => turn(`ok\n${TRAILER}\n${JSON.stringify({
+  step: 'r2-triage', dispositions: [{ id: 'G2-1', action: 'fixed', severity: 'P2', replyId: '991' }],
+})}`)
+
+for (const moved of [false, true]) {
+  test(`automatic advancement keeps L1 pinned after a verified fix (another push: ${moved})`, async ($, on) => {
+    const { a, w } = await resumeToTriage($, on)
+    const original = await runOf(w)
+    w.git.head = 'H3'
+    w.gh.prHead = 'H3'
+    await done($, fixedInA())
+    expect((await runOf(w)).phase).toBe('verify')
+    if (moved) w.gh.prHead = 'H4'
+    const verdict = { step: 'r2-verify', verdicts: [{ id: 'G2-1', holds: true }] }
+    await done($, turn(`v\n${TRAILER}\n${JSON.stringify(verdict)}`, `agent-${w.spawned.length}`))
+    const current = await runOf(w)
+    if (moved) {
+      expect(current.status).not.toBe('running')
+      expect(w.git.head).toBe('H3')
+      expect((w.stored(recordKey(a.root, a.branch)) as LifecycleRecord).postStatus).toBe('stopped')
+    } else {
+      expect(current).toMatchObject({ id: original.id, phase: 'collect', round: 3, resumeTarget: { root: a.root, pr: 41, lifecycleId: 'L1', head: 'H3' } })
+    }
+  })
+}
+
+test('a late triage answer never processes feedback in a replacement with the same generation', async ($, on) => {
+  const { a, w, put } = await resumeToTriage($, on)
+  const replacement = { ...a, lifecycleId: 'new', pr: 53 }
+  put(replacement)
+  await done($, fixedInA())
+  expect(w.stored(recordKey(a.root, a.branch))).toEqual(replacement)
+  expect(w.run?.status).not.toBe('running')
+  expect(w.spawned).toEqual([])
+})
+
+test('an explicit same-head answer carries its target into the review of the verified fix', async ($, on) => {
+  const { a, w, put, enter, resume } = resumeWorld($, on)
+  put({
+    ...a, postStatus: 'blocked', rounds: [roundOf({ phase: 'post', kind: 'baseline', startHead: a.head, endHead: a.head })],
+    findings: a.findings.map(one => ({ ...one, status: 'open' })),
+  })
+  await enter(a)
+  await resume()
+  await w.clock.advance(2000)
+  expect(w.run).toMatchObject({ isAnswer: true, phase: 'triage', resumeTarget: { lifecycleId: 'L1' } })
+  w.git.head = 'H3'
+  w.gh.prHead = 'H3'
+  const dispositions = [{ id: 'R1-1', action: 'fixed', note: 'fixed' }]
+  await done($, turn(`ok\n${TRAILER}\n${JSON.stringify({ step: 'r1-triage', dispositions })}`))
+  const verdict = { step: 'r1-verify', verdicts: [{ id: 'R1-1', holds: true }] }
+  await done($, turn(`v\n${TRAILER}\n${JSON.stringify(verdict)}`, `agent-${w.spawned.length}`))
+  expect(w.run).toMatchObject({ phase: 'collect', round: 2, resumeTarget: { root: a.root, pr: 41, lifecycleId: 'L1', head: 'H3' } })
+  expect((w.stored(recordKey(a.root, a.branch)) as LifecycleRecord).rounds).toHaveLength(1)
+})
+
+for (const change of ['push', 'replacement']) {
+  test(`targeted filing stops after a ${change} between creating the label and posting the issue`, async ($, on) => {
+    const { a, w, put } = await resumeToTriage($, on)
+    const dispositions = [{ id: 'G2-1', action: 'deferred', severity: 'P2', note: 'requires a new API', replyId: '991' }]
+    await done($, turn(`ok\n${TRAILER}\n${JSON.stringify({ step: 'r2-triage', dispositions })}`))
+    const replacement = { ...a, lifecycleId: 'replaced' }
+    w.gh.onLabelCreate = () => {
+      if (change === 'push') w.gh.prHead = 'H4'
+      else put(replacement)
+    }
+    const verdict = { step: 'r2-verify', verdicts: [{ id: 'G2-1', holds: true }] }
+    await done($, turn(`v\n${TRAILER}\n${JSON.stringify(verdict)}`, `agent-${w.spawned.length}`))
+    expect(w.gh.labelled).toHaveLength(1)
+    expect(w.gh.filed).toEqual([])
+    if (change === 'replacement') expect(w.stored(recordKey(a.root, a.branch))).toEqual(replacement)
+  })
+}
+
+test('a late disposition between the controller read and installation is not overwritten by the targeted run', async ($, on) => {
+  const { a, w, put, enter, resume } = resumeWorld($, on)
+  await enter(a)
+  const key = recordKey(a.root, a.branch)
+  let ownedReads = 0
+  w.gh.onPrView = () => {
+    if (!w.store.has(`${key}:owner`) || ++ownedReads !== 2) return
+    put({ ...a, findings: a.findings.map(f => ({ ...f, status: 'reported-fixed' })) })
+  }
+  await resume()
+  expect(ownedReads).toBeGreaterThanOrEqual(2)
+  expect((w.stored(key) as LifecycleRecord).findings[0]?.status).toBe('reported-fixed')
+  expect(w.run?.status).not.toBe('running')
+})
+
+test('a targeted Jira retry rechecks the selected lifecycle after writing the description and cleans it up', async ($, on) => {
+  const { a, w, put, enter, resume } = resumeWorld($, on)
+  w.git.roster = '{"jiraProject":"KAN"}'
+  const replacement: LifecycleRecord = { ...a, lifecycleId: 'new', pr: 53 }
+  put({
+    ...a, postStatus: 'awaiting-decision', rounds: [roundOf({ phase: 'post', kind: 'baseline', startHead: a.head, endHead: a.head })],
+    findings: a.findings.map(one => ({
+      ...one, status: 'deferred', isSecurity: true, severity: 'P1', jiraError: 'lost answer',
+      history: [{ status: 'deferred', deferral: 'agreed', by: 'codex', round: 1, at: 1 }],
+    })),
+  })
+  w.afterWrite = () => { put(replacement) }
+  await enter(a)
+  await resume()
+  expect(w.written).toHaveLength(1)
+  expect(w.acli.calls.map(argv => argv[2])).toEqual(['search'])
+  expect(w.files.size).toBe(0)
+  expect(w.stored(recordKey(a.root, a.branch))).toEqual(replacement)
+})
+
+test('the ready-to-post transition cannot demote a replacement selected during the filing-plan read', async ($, on) => {
+  const { a, w, put, enter, resume } = resumeWorld($, on)
+  const key = recordKey(a.root, a.branch)
+  const ready: LifecycleRecord = { ...a, phase: 'ready', postStatus: undefined }
+  const replacement = { ...ready, lifecycleId: 'new', pr: 53 }
+  put(ready)
+  await enter(a)
+  w.git.onRoster = () => {
+    if (!w.store.has(`${key}:owner`)) return
+    w.git.onRoster = undefined
+    put(replacement)
+  }
+  await resume()
+  expect(w.stored(key)).toEqual(replacement)
+  expect(w.run).toBeUndefined()
+})
+
+for (const state of ['MERGED', 'CLOSED']) {
+  test(`a targeted poll still closes the same PR when GitHub reports ${state}`, async ($, on) => {
+    const { a, w, enter, resume } = resumeWorld($, on)
+    await enter(a, false)
+    await resume()
+    w.gh.state = state
+    await w.clock.advance(30_000)
+    expect(w.stored(recordKey(a.root, a.branch))).toMatchObject({ phase: 'archived' })
+    expect(w.run?.status).not.toBe('running')
+  })
+}
+
+test('a push after selection and before the first poll cannot fast-forward A or launch a different review', async ($, on) => {
+  const { a, w, enter, resume } = resumeWorld($, on)
+  await enter(a)
+  await resume()
+  w.gh.prHead = 'new'
+  w.git.isAncestor = true
+  await w.clock.advance(90_000)
+  expect(w.git.head).toBe(a.head)
+  expect(w.run?.status).not.toBe('running')
+  expect([w.prompts, w.spawned]).toEqual([[], []])
+  expect(w.stored(recordKey(a.root, a.branch))).toMatchObject({ head: a.head, rounds: a.rounds })
+})
+
+test('a new lifecycle on the same branch before dispatch is not polled or written by the old run', async ($, on) => {
+  const { a, w, enter, resume, put } = resumeWorld($, on)
+  await enter(a)
+  await resume()
+  const replacement = { ...a, lifecycleId: 'new', pr: 53 }
+  put(replacement)
+  await w.clock.advance(90_000)
+  expect(w.stored(recordKey(a.root, a.branch))).toEqual(replacement)
+  expect([w.prompts, w.spawned]).toEqual([[], []])
+  expect(w.run?.status).not.toBe('running')
+})
+
+test('a stopped targeted run still tells the main agent once and resumes only on request after restart', async ($, on) => {
+  const { a, w, enter, resume } = resumeWorld($, on)
+  await enter(a)
+  await resume()
+  await resume('stop')
+  await w.clock.advance(2000)
+  expect(w.prompts.filter(line => line.includes('stopped the gate'))).toHaveLength(1)
+  await enter(a)
+  expect(w.run).toBeUndefined()
+  await resume()
+  expect(w.run).toMatchObject({ branch: a.branch, phase: 'collect', round: 2 })
+  expect(w.stored(recordKey(a.root, a.branch))).toMatchObject({ lifecycleId: 'L1', allowance: 2, attempts: 1 })
+})
+
+test('a targeted ready prompt is delivered only once even if repeated before the first flush', async ($, on) => {
+  const { a, w, put, enter, resume } = resumeWorld($, on)
+  put({ ...a, phase: 'ready', postStatus: undefined, rounds: [roundOf({ phase: 'post', kind: 'baseline', startHead: a.head, endHead: a.head })] })
+  await enter(a)
+  await resume()
+  await resume()
+  await w.clock.advance(2000)
+  expect(w.prompts).toHaveLength(1)
+  expect(w.prompts[0]).toContain('#41')
+})
+
+test('a queued targeted ready prompt is dropped if another checkout becomes current', async ($, on) => {
+  const { a, b, w, put, enter, resume } = resumeWorld($, on)
+  put({ ...a, phase: 'ready', postStatus: undefined, rounds: [roundOf({ phase: 'post', kind: 'baseline', startHead: a.head, endHead: a.head })] })
+  await enter(a)
+  await resume()
+  expect(w.stored(recordKey(a.root, a.branch))).toMatchObject({ phase: 'ready' })
+  Object.assign(w.git, { toplevel: b.root, branch: b.branch, head: b.head })
+  await w.clock.advance(2000)
+  expect(w.prompts).toEqual([])
+})
+
+test('an invisible, ambiguous, missing or malformed resume target never resumes B or becomes a base', async ($, on) => {
+  const { a, b, w, put, enter, resume } = resumeWorld($, on)
+  await enter(b)
+  w.store.delete(recordKey(a.root, a.branch))
+  const before = JSON.stringify([...w.store])
+  expect(await resume()).toContain('not visible here')
+  for (const args of ['resume #0', 'resume #bad', 'resume #41 main', 'resume main #41', 'resume --branch feature/a', 'resume #9007199254740993']) {
+    expect(await resume(args)).toContain('Usage:')
+  }
+  expect(JSON.stringify([...w.store])).toBe(before)
+  put(a)
+  put({ ...a, root: '/copy', lifecycleId: 'L3' })
+  expect(await resume()).toContain('ambiguous')
+  expect([w.git.fetches, w.spawned, w.prompts]).toEqual([[], [], []])
+  expect(w.run).toBeUndefined()
+})
+
+test('resume dev still supplies the pre-PR base', async ($, on) => {
+  const { b, put, enter, resume, w } = resumeWorld($, on)
+  put({ ...b, phase: 'pre', pr: undefined })
+  w.gh.hasPr = false
+  await enter(b)
+  await resume('resume dev')
+  expect(w.git.fetches[0]).toContain('origin dev')
+  expect(w.stored(recordKey(b.root, b.branch))).toMatchObject({ base: 'dev', lifecycleId: 'L2' })
+})
+
+test('resume checks the session root, actual head repo, PR, base, branch, origin, SHA and clean checkout before claiming', async ($, on) => {
+  const { a, b, w, enter, resume } = resumeWorld($, on)
+  await enter(b)
+  Object.assign(w.git, { toplevel: a.root, branch: a.branch, head: a.head })
+  expect(await resume()).toContain('session in /a')
+  await enter(a)
+  const before = JSON.stringify([...w.store])
+  const bad = async (git: Partial<World['git']>, gh: Partial<World['gh']>, reason: string) => {
+    const clean = { git: w.git, gh: w.gh }
+    w.git = { ...w.git, ...git }
+    w.gh = { ...w.gh, ...gh }
+    expect(await resume()).toContain(reason)
+    Object.assign(w, clean)
+  }
+  await bad({ dirty: '?? work' }, {}, 'dirty')
+  for (const git of [{ branch: 'HEAD' }, { head: 'other' }, { branch: b.branch }]) await bad(git, {}, 'branch or commit does not match')
+  await bad({ origin: 'git@gitlab.com:example/app' }, {}, 'verified GitHub origin')
+  await bad({ pushOrigin: 'git@github.com:other/app' }, {}, 'push destination')
+  await bad({}, { forkOwner: 'other' }, 'head repository')
+  for (const gh of [{ repo: 'other/app' }, { state: 'MERGED' }, { pr: 42 }]) await bad({}, gh, 'did not confirm this PR as OPEN')
+  for (const gh of [{ prHead: 'new' }, { base: 'dev' }, { headRef: b.branch }]) await bad({}, gh, 'PR base, branch or head changed')
+  await bad({}, { hasPr: false }, 'could not confirm the PR')
+  await bad({}, { isBroken: true }, 'could not be verified')
+  expect(JSON.stringify([...w.store])).toBe(before)
+  expect([w.git.fetches, w.spawned, w.prompts]).toEqual([[], [], []])
+})
+
+for (const race of ['push', 'detached', 'reset', 'gone', 'taken'] as const) {
+  test(`resume #41 refuses a target ${race} during scope without starting, logging to its successor or falling back`, async ($, on) => {
+    const { a, b, put, w, enter, resume } = resumeWorld($, on)
+    await enter(a)
+    const key = recordKey(a.root, a.branch)
+    w.git.onFetch = () => {
+      if (race === 'push') w.gh.prHead = 'new'
+      if (race === 'detached') w.git.branch = 'HEAD'
+      if (race === 'reset') put({ ...a, lifecycleId: 'replaced' })
+      if (race === 'gone') w.store.delete(key)
+      if (race === 'taken') w.store.set(`${key}:owner`, { sessionId: 'new-driver', beatAt: 1000 })
+    }
+    expect(await resume()).toContain('Not resumed')
+    await w.clock.advance(2000)
+    expect(w.run?.status).not.toBe('running')
+    expect([w.spawned, w.prompts]).toEqual([[], []])
+    expect(w.stored(key)).toEqual(race === 'gone' ? undefined : race === 'reset' ? { ...a, lifecycleId: 'replaced' } : a)
+    expect(w.stored(recordKey(b.root, b.branch))).toEqual(b)
+  })
 }
 
 test('status lists both worktrees in order, marking the checkout, not the stopped run', async ($, on) => {
