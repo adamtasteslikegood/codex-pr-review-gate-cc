@@ -122,7 +122,7 @@ test('record and lease ops on a tombstone answer 410', async () => {
     { op: 'commit', rev, record: { lifecycleId: 'L1' }, secret: SECRET },
     { op: 'claim', holder: 'h2', secret: SECRET },
     { op: 'beat', secret: SECRET },
-    { op: 'release', secret: SECRET },
+    { op: 'releaseIf', holder: 'h1', token: 1, secret: SECRET },
     { op: 'moveTo', pr: 8, secret: SECRET },
   ]
   for (const body of ops) {

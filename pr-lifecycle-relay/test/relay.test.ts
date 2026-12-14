@@ -176,7 +176,7 @@ test('a lapsed lease cannot be revived or released by its old holder', async () 
   await call(adam, { op: 'claim', holder: 'session-a', secret }, path)
   await wait(LEASE_MS + 100)
   assert.equal((await call(adam, { op: 'beat', secret }, path)).status, 409)
-  assert.equal((await call(adam, { op: 'release', secret }, path)).status, 409)
+  assert.equal((await call(adam, { op: 'releaseIf', holder: 'session-a', token: 1, secret }, path)).status, 409)
   assert.equal((await call(await sign(service(CODEX)), { op: 'claim', holder: 'session-b', secret: secretOf() }, path)).status, 200)
 })
 
@@ -192,16 +192,16 @@ test('what a read shows of a lease grants nothing: another principal or checkout
     const copied = { token: seen.token, holder: seen.holder, secret: secretOf() }
     assert.equal((await call(who, { op: 'commit', rev: 0, record: { x: 1 }, ...copied }, path)).status, 423)
     assert.equal((await call(who, { op: 'beat', ...copied }, path)).status, 409)
-    assert.equal((await call(who, { op: 'release', ...copied }, path)).status, 409)
+    assert.equal((await call(who, { op: 'releaseIf', ...copied }, path)).status, 409)
     assert.equal((await call(who, { op: 'claim', ...copied }, path)).status, 423)
   }
   // Another principal holding the very secret is still not the holder.
   assert.equal((await call(codex, { op: 'claim', holder: 'checkout-a', secret }, path)).status, 423)
-  assert.equal((await call(codex, { op: 'release', secret }, path)).status, 409)
+  assert.equal((await call(codex, { op: 'releaseIf', holder: 'checkout-a', token: mine.token, secret }, path)).status, 409)
   const renewed = await call(adam, { op: 'claim', holder: 'checkout-a', secret }, path)
   assert.equal(renewed.status, 200)
   assert.equal((renewed.json.lease as Held).token, mine.token)
-  assert.equal((await call(adam, { op: 'release', secret }, path)).status, 200)
+  assert.equal((await call(adam, { op: 'releaseIf', holder: 'checkout-a', token: mine.token, secret }, path)).status, 200)
 })
 
 // ---------------------------------------------------------------- filing

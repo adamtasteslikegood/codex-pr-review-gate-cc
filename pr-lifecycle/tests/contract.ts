@@ -60,6 +60,25 @@ const moved = { lifecycleId: 'L6', branch: MOVE, phase: 'review' }
 
 export const CONTRACT: Case[] = [
   {
+    name: 'a release is fenced even when the same session takes again before delivery or replay',
+    steps: [
+      { as: 'ADAM', path: pr(512), body: { op: 'claim', holder: 'a', secret: SECRET_A }, status: 200, match: { lease: { token: 1 } } },
+      { as: 'ADAM', path: pr(512), body: { op: 'take', holder: 'a', secret: SECRET_A }, status: 200, match: { lease: { token: 2 } } },
+      { as: 'ADAM', path: pr(512), body: { op: 'release', secret: SECRET_A }, status: 400 },
+      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'a', secret: SECRET_A }, status: 400 },
+      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: '2', secret: SECRET_A }, status: 400 },
+      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: 1, secret: SECRET_A }, status: 409, match: { lease: { token: 2 } } },
+      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: 1, secret: SECRET_A }, status: 409 },
+      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'b', token: 2, secret: SECRET_A }, status: 409 },
+      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_B }, status: 409 },
+      { as: 'CODEX', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_A }, status: 409 },
+      { as: 'READER', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_A }, status: 403 },
+      { as: 'READER', path: pr(512), body: { op: 'read' }, status: 200, match: { lease: { holder: 'a', token: 2 }, lastWrite: { op: 'take from a' } } },
+      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_A }, status: 200 },
+      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_A }, status: 409, match: { lease: null } },
+    ],
+  },
+  {
     name: 'claim, commit, read, beat and release',
     steps: [
       { as: 'ADAM', path: pr(501), body: { op: 'claim', holder: 'session-a', secret: SECRET_A }, status: 200, match: { lease: { holder: 'session-a', principal: ADAM, token: 1 } } },
@@ -75,8 +94,8 @@ export const CONTRACT: Case[] = [
       { as: 'NOBODY', path: pr(501), body: { op: 'read' }, status: 401, isText: true },
       { as: 'ADAM', path: pr(501), body: { op: 'beat', secret: SECRET_A }, status: 200, match: { lease: { holder: 'session-a', token: 1 } } },
       { as: 'ADAM', path: pr(501), body: { op: 'beat', secret: SECRET_B }, status: 409 },
-      { as: 'ADAM', path: pr(501), body: { op: 'release', secret: SECRET_A }, status: 200, match: {} },
-      { as: 'ADAM', path: pr(501), body: { op: 'release', secret: SECRET_A }, status: 409, match: { lease: null } },
+      { as: 'ADAM', path: pr(501), body: { op: 'releaseIf', holder: 'session-a', token: 1, secret: SECRET_A }, status: 200, match: {} },
+      { as: 'ADAM', path: pr(501), body: { op: 'releaseIf', holder: 'session-a', token: 1, secret: SECRET_A }, status: 409, match: { lease: null } },
       { as: 'READER', path: pr(501), body: { op: 'read' }, status: 200, match: { rev: 1, lease: null, lastWrite: { op: 'release', rev: 1 } } },
       { as: 'ADAM', path: pr(501), body: { op: 'nope' }, status: 400 },
     ],

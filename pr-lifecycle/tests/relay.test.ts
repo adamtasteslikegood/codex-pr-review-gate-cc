@@ -348,7 +348,7 @@ test('the fake: a beat after the lease lapsed is 409, even from its holder', asy
   expect(await relayCall($, relayAs('ADAM'), path, { op: 'beat', secret })).toMatchObject({ status: 200 })
   await w.clock.advance(1_100)
   expect(await relayCall($, relayAs('ADAM'), path, { op: 'beat', secret })).toMatchObject({ status: 409, json: { error: 'the lease is lost' } })
-  expect(await relayCall($, relayAs('ADAM'), path, { op: 'release', secret })).toMatchObject({ status: 409 })
+  expect(await relayCall($, relayAs('ADAM'), path, { op: 'releaseIf', holder: 'h', token: 1, secret })).toMatchObject({ status: 409 })
   // Lapsed, it is anyone's to claim: another principal, with a token that fences the old holder out.
   expect(await relayCall($, relayAs('CODEX'), path, { op: 'claim', holder: 'c', secret: 'c'.repeat(40) })).toMatchObject({ status: 200, json: { lease: { token: 2 } } })
 })

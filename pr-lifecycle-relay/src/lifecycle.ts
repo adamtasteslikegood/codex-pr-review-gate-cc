@@ -57,7 +57,7 @@ type LogStore = { lines: LogLine[]; dropped: number; seq: number }
 export type Tombstone = { movedTo: number; lifecycleId: string; record?: unknown }
 
 /** The ops a tombstone refuses with 410, apart from a fresh start: every record and lease op, so no boundary beat succeeds on the source. */
-const FROZEN_OPS = new Set(['commit', 'claim', 'beat', 'take', 'release', 'moveTo'])
+const FROZEN_OPS = new Set(['commit', 'claim', 'beat', 'take', 'releaseIf', 'moveTo'])
 
 /** R106: the relay keeps the last 1000 log lines per object; older ones are counted in `logDropped`. */
 export const RELAY_LOG_CAP = 1000
@@ -148,7 +148,7 @@ const NEEDS: Record<string, Need> = {
   log: 'operate',
   snapshot: 'operate',
   beat: 'operate',
-  release: 'operate',
+  releaseIf: 'operate',
   moveTo: 'operate',
   moveDone: 'operate',
   fileClaim: 'operate',
@@ -312,8 +312,13 @@ export class LifecycleObject {
         await save({ ...s, lease }, 'beat')
         return reply(200, { lease: shown(lease) })
       }
-      case 'release': {
-        if (!isLive(s.lease) || !isMine(s.lease)) return reply(409, { error: 'the lease is lost', lease: shown(s.lease) })
+      case 'releaseIf': {
+        if (typeof body.holder !== 'string' || typeof body.token !== 'number' || !Number.isSafeInteger(body.token) || body.token < 1) {
+          return reply(400, { error: 'releaseIf needs a holder and a positive token' })
+        }
+        if (!isLive(s.lease) || !isMine(s.lease) || s.lease.holder !== body.holder || s.lease.token !== body.token) {
+          return reply(409, { error: 'the lease is lost', lease: shown(s.lease) })
+        }
         await save({ ...s, lease: null }, 'release')
         return reply(200, {})
       }

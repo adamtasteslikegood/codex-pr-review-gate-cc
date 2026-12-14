@@ -94,7 +94,7 @@ const trimmed = <T>(archives: T[]): T[] => {
 }
 const WRITE_CAP = 100
 const MIN_SECRET = 32
-const FROZEN_OPS = new Set(['commit', 'claim', 'beat', 'take', 'release', 'moveTo'])
+const FROZEN_OPS = new Set(['commit', 'claim', 'beat', 'take', 'releaseIf', 'moveTo'])
 type Need = 'read' | 'operate' | 'admin'
 const NEEDS: Record<string, Need> = {
   read: 'read',
@@ -106,7 +106,7 @@ const NEEDS: Record<string, Need> = {
   log: 'operate',
   snapshot: 'operate',
   beat: 'operate',
-  release: 'operate',
+  releaseIf: 'operate',
   moveTo: 'operate',
   moveDone: 'operate',
   fileClaim: 'operate',
@@ -360,8 +360,13 @@ export function fakeRelay(on: On, opts: FakeRelayOptions = {}): FakeRelay {
         save({ ...s, lease }, 'beat')
         return json(200, { lease: shown(lease) })
       }
-      case 'release': {
-        if (!isLive(s.lease) || !isMine(s.lease)) return json(409, { error: 'the lease is lost', lease: shown(s.lease) })
+      case 'releaseIf': {
+        if (typeof body.holder !== 'string' || typeof body.token !== 'number' || !Number.isSafeInteger(body.token) || body.token < 1) {
+          return json(400, { error: 'releaseIf needs a holder and a positive token' })
+        }
+        if (!isLive(s.lease) || !isMine(s.lease) || s.lease.holder !== body.holder || s.lease.token !== body.token) {
+          return json(409, { error: 'the lease is lost', lease: shown(s.lease) })
+        }
         save({ ...s, lease: null }, 'release')
         return json(200, {})
       }
