@@ -1632,6 +1632,8 @@ test('waive post refuses a hold still in live triage without ending the review o
   const post = await say($, 'waive post reviewed by hand')
   expect(post.text).toContain('/pr-gate waive G2-1 <reason>')
   expect(post.text).toContain('No post waiver was recorded.')
+  expect((await say($, 'waive G2-1 reviewed by hand')).text).toContain('there is no finding G2-1')
+  expect(post.text).toContain('wait for triage to record G2-1 before using /pr-gate waive G2-1 <reason>')
   await w.clock.advance(1000)
   expect((await recordOf(w)).waivers).toEqual([])
   expect((await runOf(w)).id).toBe(run.id)
@@ -1652,6 +1654,7 @@ test('waive post sees a hold that reaches triage during the PR read', async ($, 
   }
   const post = await say($, 'waive post reviewed by hand')
   expect(post.text).toContain('/pr-gate waive G2-1 <reason>')
+  expect(post.text).toContain('wait for triage')
   expect((await recordOf(w)).waivers).toEqual([])
   expect((await runOf(w)).phase).toBe('triage')
 })
@@ -1665,6 +1668,7 @@ test('waive post checks the locked record even when live triage has no hold', as
   }
   const post = await say($, 'waive post reviewed by hand')
   expect(post.text).toContain('/pr-gate waive G2-1 <reason>')
+  expect(post.text).not.toContain('wait for triage')
   expect((await recordOf(w)).waivers).toEqual([])
   expect((await runOf(w)).phase).toBe('triage')
 })

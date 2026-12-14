@@ -1453,9 +1453,11 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
     if (security.length === 0 && live) security.push(...securityHolds({ findings: live.findings, waivers: current.waivers }))
     if (security.length === 0) return undefined
     const one = security.length === 1
+    const unsaved = security.filter(finding => !current.findings.some(saved => saved.id === finding.id))
+    const wait = unsaved.length === 0 ? '' : `wait for triage to record ${ids(unsaved)} before using `
     return (
       `/${COMMAND}: ${ids(security)} ${one ? 'is a security P1' : 'are security P1s'} holding the merge of ${branch}, and only a waiver naming ` +
-      `${one ? 'it' : 'each'} releases ${one ? 'it' : 'them'}: ${security.map(each => `/${COMMAND} waive ${each.id} <reason>`).join(', ')}. ` +
+      `${one ? 'it' : 'each'} releases ${one ? 'it' : 'them'}: ${wait}${security.map(each => `/${COMMAND} waive ${each.id} <reason>`).join(', ')}. ` +
       'No post waiver was recorded.'
     )
   }
