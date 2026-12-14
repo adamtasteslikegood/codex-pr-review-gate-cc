@@ -2735,6 +2735,52 @@ test('pane Stop cannot follow a phase change during the ownership check', async 
 })
 
 for (const action of ['stop', 'waive-post']) {
+  test(`pane ${action} rejects a cached collect revision when a poll reaches triage during PR lookup`, async ($, on) => {
+    let snapshot: unknown
+    let replay = false
+    on('state.set', RUN, (_$, e, next) => {
+      replay = false
+      return next(e)
+    })
+    const w = world(on)
+    on('state.get', RUN, async (_$, e, next) => {
+      if (replay) return snapshot as never
+      const read = await next(e)
+      if (w.run?.phase === 'collect') snapshot = read
+      return read
+    })
+    w.git.roster = roster
+    await toPost($, w)
+    w.gh.comments = [inline(11, '**P1** SQL injection', w.gh.prHead)]
+    w.gh.reviews = covers(w.gh.prHead)
+    const ui = await mountPane($)
+    if (action === 'waive-post') await ui.press({ key: action })
+    let release!: () => void
+    let reading!: () => void
+    const resume = new Promise<void>(resolve => { release = resolve })
+    const waiting = new Promise<void>(resolve => { reading = resolve })
+    w.gh.onPrView = async () => {
+      w.gh.onPrView = undefined
+      reading()
+      await resume
+    }
+    const clicked = action === 'stop' ? ui.press({ key: action }) : ui.input({ key: 'reason', text: 'checked' })
+    await waiting
+    await w.clock.advance(30_000)
+    const reached = w.run
+    const saved = JSON.stringify([...w.store])
+    replay = true
+    release()
+    await clicked
+    expect(reached).toMatchObject({ phase: 'triage', findings: [expect.objectContaining({ id: 'G2-1', isSecurity: true })] })
+    expect(w.toasts.at(-1)).toContain('Not applied')
+    expect(w.run).toEqual(reached)
+    expect(JSON.stringify([...w.store])).toBe(saved)
+    await w.clock.advance(1000)
+    expect(w.prompts.some(text => text.includes('the person waived') || text.includes('the person stopped'))).toBe(false)
+    await ui.unmount()
+  })
+
   test(`pane ${action} and a late triage response cannot split the record write from the run transition`, async ($, on) => {
     const w = world(on)
     w.git.roster = roster

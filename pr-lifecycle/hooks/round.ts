@@ -683,8 +683,13 @@ export const paneKey = (rec: LifecycleRecord, run: Run | null, slug: string): st
 export async function paneRun($: Engine, pane: PaneTarget, rec: LifecycleRecord | undefined): Promise<Run | null | undefined> {
   if (!rec || await isOwnedElsewhere($, rec.root, rec.branch)) return undefined
   pane.release = await reserveRunWrite()
-  const live = await getRun($)
-  return paneKey(rec, live, pane.slug) === pane.key ? live : undefined
+  let matched: Run | null | undefined
+  await update($, runAtom, current => {
+    const live = current ?? null
+    matched = paneKey(rec, live, pane.slug) === pane.key ? live : undefined
+    return live
+  })
+  return matched
 }
 
 export async function paneConfirmation($: Engine, pane: PaneTarget, written: LifecycleRecord, run: Run | null): Promise<string | undefined> {
