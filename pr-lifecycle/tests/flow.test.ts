@@ -1677,6 +1677,22 @@ test('waive post and a reviewer answer cannot split the record write from the ru
   expect((await recordOf(w)).waivers).toHaveLength(1)
 })
 
+test('waive post does not deadlock a second command while logging the first change of owner (R118)', async ($, on) => {
+  const w = world(on)
+  await toPost($, w)
+  w.store.set(OWNER, { sessionId: 'previous', beatAt: 1000 })
+  let second: ReturnType<typeof say> | undefined
+  w.beforeRead = async key => {
+    if (key !== OWNER || (await recordOf(w)).waivers.length === 0) return
+    w.beforeRead = undefined
+    second = say($, 'waive post second')
+    await w.clock.advance(1000)
+  }
+  expect((await say($, 'waive post first')).text).toContain('waived post-PR review')
+  expect((await second)?.text).toContain('No post waiver was recorded.')
+  expect((await recordOf(w)).waivers.map(one => one.reason)).toEqual(['first'])
+})
+
 test('waive post refuses a hold still in live triage without ending the review or prompting the agent', async ($, on) => {
   const w = world(on)
   await toTriage($, w)

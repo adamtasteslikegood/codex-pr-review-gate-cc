@@ -381,6 +381,20 @@ test('a stop inside the fix prompt\'s boundary: the run is read again after it, 
   expectOnlyTheStop(w, prompts)
 })
 
+test('waive post cannot create a branch waiver beside a busy shared PR with no local mirror (R118)', async ($, on) => {
+  const { w, fake, seen } = relayed(on)
+  w.gh.hasPr = true
+  const rec = newRecord({ root: '/elsewhere', branch: 'feat/x', base: 'dev', head: w.gh.prHead, tier: 'standard', tierWhy: 'x', lane: 'full', allowance: 4, at: 1 })
+  expect(await asAdam(fake, PR_PATH, { op: 'claim', holder: 'session-2', secret: SECRET_2 })).toBe(200)
+  expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 0, record: { ...rec, phase: 'post', pr: 1, slug: SLUG }, secret: SECRET_2 })).toBe(200)
+  fake.index.clear()
+  const post = await say($, 'waive post reviewed by hand')
+  expect(post.text).toContain('No post waiver was recorded.')
+  expect(seen.filter(one => ['claim', 'take', 'commit', 'release'].includes(one.op))).toEqual([])
+  expect(w.stored(KEY)).toBeUndefined()
+  expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe('session-2')
+})
+
 test('waive post waits for the shared driver even when it changes after preflight (R118)', { timeoutMs: 15_000 }, async ($, on) => {
   const { w, fake, seen, after } = relayed(on)
   await $.tool.call(createPr)
