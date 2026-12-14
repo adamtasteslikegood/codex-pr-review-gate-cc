@@ -726,7 +726,8 @@ fresh start must not repeat: feedback already answered is not answered again.
 **Typed `/pr-gate waive post` (R118).** If a reviewer has answered but the gate has not yet classified
 or discarded that answer, wait and retry. If a finding still in triage needs a named waiver, wait for
 triage to record its ID first. The command covers the head GitHub reports even when the record is behind (R80).
-On a shared review the command claims the lease without taking it from another session, even your own.
+On a shared review, run the command in a checkout with the PR's mirror. It claims the lease without
+taking it from another session, even your own.
 If another session holds it or ownership cannot be confirmed, wait for release or expiry and reconnect
 if needed, then retry. A refusal after a claim leaves the lease to expire rather than risking a newer lease.
 

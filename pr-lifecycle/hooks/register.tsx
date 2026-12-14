@@ -90,6 +90,7 @@ import {
 } from './round'
 import type { Config, RecordKey } from './round'
 import { renderPane } from './pane'
+import { relayOf } from './relay'
 import { inspectRecords, latestArchive, liveRecords, loadRecord, logEvent, relayLog, RelayRefused, releaseLease, stuckFilings, transact, updateRecord, upsertRecord } from './store'
 import type { Inspection, RelayLine, RelayLog } from './store'
 import { matchesResume, selectResume } from './resume'
@@ -1469,6 +1470,9 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
   if (refusal !== undefined) return refusal
   const pr = await openPrOf($, root, branch)
   if (pr && rec?.pr !== undefined && pr.number !== rec.pr) return changed
+  if (pr && (rec?.relayRev === undefined || rec.pr === undefined) && !('local' in await relayOf($, root, pr.baseRefName))) {
+    return `/${COMMAND}: no shared PR record here. Check /${COMMAND} status #${pr.number} and retry in the owning checkout. No post waiver was recorded.`
+  }
   const at = pr?.headRefOid ?? head
   // A record started here only carries the waiver: its base is the PR's, else the default branch (R1-5), else the first gated base.
   const fallback = rec === undefined && pr === undefined ? (await defaultBranchOf($, root)).name : undefined
@@ -1487,9 +1491,8 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
       return `/${COMMAND}: ${heldNoteOf() ?? 'shared ownership could not be confirmed'}. Wait for ownership and retry. No post waiver was recorded.`
     }
   }
-  let releaseWrite: (() => void) | undefined
+  const releaseWrite = expected ? await reserveRunWrite() : undefined
   const savePost = () => upsertRecord($, root, branch, async one => {
-    if (expected) releaseWrite = await reserveRunWrite()
     refusal = await recheckPost(one)
     if (refusal !== undefined) return undefined
     const base =
