@@ -395,6 +395,30 @@ test('waive post checks a stale mirror against the shared record before taking t
   expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe('session-1')
 })
 
+test('waive post refuses a stale shared commit without retrying or ending the review', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen } = relayed(on)
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'PASS')))
+  await $.tool.call(createPr)
+  const send = fake.fetch
+  let committed = 0
+  fake.fetch = async (url, init) => {
+    const body = JSON.parse(bodyText(init) ?? '{}') as { op?: string }
+    if (committed === 0 && body.op === 'commit') {
+      const current = fake.objects.get(PR_OBJECT)
+      committed = await asAdam(fake, PR_PATH, { op: 'commit', rev: current?.rev, record: current?.record, secret: secretOf(w) })
+    }
+    return send(url, init)
+  }
+  const from = seen.length
+  const post = await say($, 'waive post reviewed by hand')
+  expect(committed).toBe(200)
+  expect(seen.slice(from).filter(one => one.op === 'commit').map(one => one.status)).toEqual([409])
+  expect(post.text).toContain('No post waiver was recorded.')
+  expect(w.run?.status).toBe('running')
+  expect((w.stored(KEY) as LifecycleRecord).waivers).toEqual([])
+})
+
 test('a headless second session never takes a live lease; an interactive one by the same principal does', { timeoutMs: 15_000 }, async ($, on) => {
   const { w, fake, seen } = relayed(on)
   await $.tool.call(createPr)

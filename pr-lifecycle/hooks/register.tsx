@@ -1501,6 +1501,9 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
         }
         : one
     return { ...base, waivers: [...base.waivers, { scope: 'post' as const, head: at, reason, by: origin, at: now }] }
+  }).catch(async (error: unknown) => {
+    if (isKeptBy(error) || await isStoodDownBy($, { root, branch }, error)) return undefined
+    throw error
   })
   if (!waived) return refusal ?? changed
   if (stored?.relayRev === undefined) await take()
