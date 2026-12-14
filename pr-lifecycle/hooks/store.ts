@@ -8,7 +8,7 @@
 import type { EngineInterface } from 'claude-code'
 
 import { slugOf } from './core'
-import { newLifecycleId, securityHolds } from './lifecycle'
+import { mergeHolds, newLifecycleId, securityHolds } from './lifecycle'
 import { keyPath, leaseSecret, NO_CREDENTIAL, NOT_PINNED, relayAt, relayCall, relayOf, RELAY_TIMEOUT_MS, sharedStoreOf } from './relay'
 import type { Relay, RelayAnswer, SharedStore } from './relay'
 import type { Finding, LifecycleRecord, LogEntry, Waiver } from '../types'
@@ -702,32 +702,43 @@ export async function confirmMergePost($: Engine, rec: LifecycleRecord, pr: numb
   const scope = postScope(rec)
   const key = keyOf(rec)
   const posts = rec.waivers.filter(one => one.scope === 'post' && one.head === head).map(postId)
-  const relay = await relayOf($, root, rec.base)
-  const answer = 'local' in relay ? undefined : await relayCall($, relay, keyPath(rec.slug, key), { op: 'read' })
+  const unchanged = (latest?: LifecycleRecord) => latest && postScope(latest) === scope && keyOf(latest) === key &&
+    latest.relayRev === relayRev && latest.phase === rec.phase && latest.head === rec.head &&
+    JSON.stringify(latest.waivers) === JSON.stringify(rec.waivers) && JSON.stringify(latest.findings) === JSON.stringify(rec.findings)
   return lockRecord(root, branch, async () => {
-    const latest = await loadRecord($, root, branch)
-    if (!latest || postScope(latest) !== scope || keyOf(latest) !== key || latest.relayRev !== relayRev ||
-      latest.phase !== rec.phase || latest.head !== rec.head || JSON.stringify(latest.waivers) !== JSON.stringify(rec.waivers) ||
-      JSON.stringify(latest.findings) !== JSON.stringify(rec.findings)) return 'conflict'
+    if (!unchanged(await loadRecord($, root, branch))) return 'conflict'
     const kept = await $.store.get(postKey(rec)) as PostReceipt | undefined
     const receipt = kept?.scope === scope && kept.rev === relayRev && kept.key === key ? kept : undefined
-    if (!answer || 'local' in relay) return receipt?.conflict ? 'conflict' : 'missing'
+    const relay = await relayOf($, root, rec.base)
+    if ('local' in relay) return receipt?.conflict ? 'conflict' : 'missing'
     const authority = postAuthority(relay)
-    const acknowledged = receipt?.authority === authority && posts.some(id => receipt.posts.includes(id))
-    if ('down' in answer) return receipt?.conflict ? 'conflict' : acknowledged ? 'confirmed' : 'missing'
-    if ('refused' in answer || answer.status !== 200) return 'conflict'
+    const prior = receipt?.authority === authority ? receipt.posts : []
+    const answer = await relayCall($, relay, keyPath(origin.slug, key), { op: 'read' })
+    if (!unchanged(await loadRecord($, root, branch))) return 'conflict'
+    if ('down' in answer) return receipt?.conflict ? 'conflict' : posts.some(id => prior.includes(id)) ? 'confirmed' : 'missing'
+    const remember = async (posts: string[], proof: PostProof): Promise<PostProof> => {
+      const conflict = proof === 'conflict'
+      if (conflict || receipt || posts.length > 0) await $.store.set(postKey(rec), { authority, scope, rev: relayRev, key, posts, conflict })
+      return proof
+    }
+    if ('refused' in answer || answer.status !== 200) return remember(prior, 'conflict')
     const { rev, record } = answer.json
     const remote = record as LifecycleRecord | null
-    const matches = typeof rev === 'number' && Number.isSafeInteger(rev) && rev > 0 && rev >= relayRev &&
-      remote?.version === 1 && remote.phase !== 'archived' && postScope(remote) === scope &&
-      Array.isArray(remote.waivers) && Array.isArray(remote.findings) && securityHolds(remote).length === 0
-    if (matches && remote.waivers.some(one => posts.includes(postId(one)))) return 'confirmed'
-    if (matches && acknowledged && rev === relayRev) {
-      const sent = redact(rec).waivers.filter(one => one.scope === 'post' && one.head === head).map(postId)
-      if (remote.waivers.some(one => sent.includes(postId(one)))) return 'confirmed'
+    if (typeof rev !== 'number' || !Number.isSafeInteger(rev) || rev <= 0 || rev < relayRev ||
+      remote?.version !== 1 || remote.phase === 'archived' || postScope(remote) !== scope ||
+      !Array.isArray(remote.waivers) || !Array.isArray(remote.findings) || securityHolds(remote).length > 0) return remember([], 'conflict')
+    const accepted = new Set(remote.waivers.filter(one => one.scope === 'post').map(postId))
+    if (rev === relayRev && prior.length > 0) {
+      const sent = redact(rec).waivers
+      rec.waivers.forEach((one, i) => {
+        const wire = sent[i]
+        if (wire && prior.includes(postId(one)) && accepted.has(postId(wire))) accepted.add(postId(one))
+      })
     }
-    if (!matches || acknowledged) await $.store.set(postKey(rec), { authority, scope, rev: relayRev, key, posts: [], conflict: !matches })
-    return matches ? 'missing' : 'conflict'
+    const confirmed = posts.some(id => accepted.has(id))
+    const stale = !confirmed && rev > relayRev && rec.phase === 'ready' &&
+      (remote.phase !== 'ready' || remote.head !== head || mergeHolds(remote).length > 0)
+    return remember(rev === relayRev ? [...accepted] : prior.filter(id => accepted.has(id)), confirmed ? 'confirmed' : stale ? 'conflict' : 'missing')
   })
 }
 
