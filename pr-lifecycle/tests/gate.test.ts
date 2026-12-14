@@ -39,6 +39,20 @@ test('status lists both worktrees in order, marking the checkout, not the stoppe
   expect(await read('log')).toContain('finished in B')
 })
 
+test('same slug on another host or an unreadable origin cannot supply a sibling record', async ($, on) => {
+  const { read, w } = worktrees($, on)
+  w.git.origins = { '/a': 'git@github.com:example/app.git' }
+  expect(await read('status #41')).toContain('L1')
+  w.git.origin = 'https://gitlab.com/example/app.git'
+  expect(await read('status #41')).toContain('not visible here')
+  w.git.origin = '/tmp/example/app.git'
+  expect(await read('log #41')).not.toContain('paused in A')
+  expect(await read('status #42')).toContain('L2')
+  w.git.origin = 'git@github.com:example/app.git'
+  w.git.origins['/a'] = ''
+  expect(await read('status #41')).toContain('not visible here')
+})
+
 test('status and log #41 select only L1, even with another repository’s #41 and the same branch on a fork', async ($, on) => {
   const { a, put, read } = worktrees($, on)
   put({ ...a, root: '/other', slug: 'other/app', lifecycleId: 'L3' })

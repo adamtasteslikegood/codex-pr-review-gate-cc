@@ -163,7 +163,31 @@ type Discovery = { slug?: string; visibility: Visibility; matches: Inspection[] 
 
 const selectorOf = (rec: LifecycleRecord): string => rec.pr === undefined ? `@${rec.branch}` : `#${rec.pr}`
 
-async function localInspections($: Engine, root: string, slug: string | undefined, history: boolean) {
+async function inspectionOrigin($: Engine, root: string) {
+  try {
+    const ran = await $.process.run(['git', 'remote', 'get-url', 'origin'], { cwd: root, timeoutMs: 5_000 })
+    if (ran.exitCode !== 0) return undefined
+    const remote = ran.stdout.trim()
+    const scp = /^(?:[^@\s/:]+@)?([\w.-]+):([^/].*)$/.exec(remote)
+    const url = new URL(scp === null ? remote : `ssh://${scp[1]}/${scp[2]}`)
+    if (!['https:', 'http:', 'ssh:', 'git:'].includes(url.protocol) || !/^\/[^/]+\/[^/]+$/.test(url.pathname)) return undefined
+    const slug = slugOf(url.pathname)
+    const host = url.protocol === 'ssh:' && url.port === '22' ? url.hostname : url.host
+    return slug && host ? { host: host.toLowerCase(), slug } : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function inspectionRelay($: Engine, root: string, rec: LifecycleRecord): Promise<Shared | { local: string }> {
+  const origin = await inspectionOrigin($, root)
+  if (origin?.host !== 'github.com' || (rec.slug !== undefined && rec.slug.toLowerCase() !== origin.slug)) {
+    return { local: 'cannot verify the GitHub origin for this record' }
+  }
+  return sharedOf($, root, rec)
+}
+
+async function localInspections($: Engine, root: string, origin: Awaited<ReturnType<typeof inspectionOrigin>>, history: boolean) {
   const roots = new Set([root])
   const trees = await $.process.run(['git', 'worktree', 'list', '--porcelain', '-z'], { cwd: root, timeoutMs: 30_000 })
   if (trees.exitCode === 0) {
@@ -171,23 +195,33 @@ async function localInspections($: Engine, root: string, slug: string | undefine
   }
   const live: LifecycleRecord[] = []
   const archives: { record: LifecycleRecord; at: number; source: 'local' | 'relay archive' }[] = []
+  const sameRepo = new Map<string, boolean>()
   for (const key of await $.store.keys()) {
     if (!key.startsWith('lifecycle:')) continue
     const archived = /:archived:(\d+)$/.exec(key)
     if (archived !== null && !history) continue
     const rec = (await $.store.get(key)) as LifecycleRecord | null | undefined
     if (rec?.version !== 1 || key !== recordKey(rec.root, rec.branch) + (archived?.[0] ?? '')) continue
-    if (slug === undefined ? rec.root !== root : rec.slug === undefined ? !roots.has(rec.root) : rec.slug.toLowerCase() !== slug) continue
+    if (origin && rec.slug !== undefined && rec.slug.toLowerCase() !== origin.slug) continue
+    if (rec.root !== root) {
+      if (!origin || (rec.slug === undefined && !roots.has(rec.root))) continue
+      if (!sameRepo.has(rec.root)) {
+        const other = await inspectionOrigin($, rec.root)
+        sameRepo.set(rec.root, other?.host === origin.host && other.slug === origin.slug)
+      }
+      if (!sameRepo.get(rec.root)) continue
+    }
     if (archived !== null) archives.push({ record: rec, at: Number(archived[1]), source: 'local' })
     else if (rec.phase !== 'archived') live.push(rec)
   }
+  live.sort((a, b) => Number(b.root === root) - Number(a.root === root))
   return { live, archives }
 }
 
 export async function inspectRecords($: Engine, root: string, bases: readonly string[], selector?: string, history = false): Promise<Discovery> {
-  const origin = await $.process.run(['git', 'remote', 'get-url', 'origin'], { cwd: root, timeoutMs: 30_000 })
-  const slug = origin.exitCode === 0 ? slugOf(origin.stdout) : undefined
-  const { live, archives } = await localInspections($, root, slug, history)
+  const origin = await inspectionOrigin($, root)
+  const slug = origin?.slug
+  const { live, archives } = await localInspections($, root, origin, history)
   if (slug === undefined) {
     const repos = [...live, ...archives.map(one => one.record)].flatMap(one => one.slug?.toLowerCase() ?? [])
     if (new Set(repos).size > 1) return { visibility: 'ambiguous repository', matches: [] }
@@ -210,7 +244,7 @@ export async function inspectRecords($: Engine, root: string, bases: readonly st
     matches.push(match)
   }
   const locals = live.filter(one => one.root === root)
-  const shared = slug === undefined ? undefined : await sharedForRoot($, root, locals, bases)
+  const shared = origin?.host === 'github.com' ? await sharedForRoot($, root, locals, bases) : undefined
   let visibility: Visibility = slug === undefined ? 'repository unknown' : 'local only'
   const checked = new Set<string>()
   if (shared !== undefined && slug !== undefined) {
@@ -234,6 +268,7 @@ export async function inspectRecords($: Engine, root: string, bases: readonly st
       else return answer.json
       return undefined
     }
+    const archived = new Set<string>()
     const read = async (key: string): Promise<void> => {
       if (checked.has(key)) return
       const json = await request(key, 'read')
@@ -244,6 +279,7 @@ export async function inspectRecords($: Engine, root: string, bases: readonly st
         const to = `#${tomb.movedTo}`
         if (selector !== undefined && selector !== to) return
         await read(to)
+        if (archived.has(to)) return
         const frozen = tomb.record as LifecycleRecord | undefined
         if (frozen?.version === 1 && frozen.lifecycleId === tomb.lifecycleId && key === `@${frozen.branch}` && (frozen.slug ?? slug).toLowerCase() === slug) {
           add({ ...frozen, pr: tomb.movedTo, relayKey: key }, 'moving')
@@ -251,7 +287,11 @@ export async function inspectRecords($: Engine, root: string, bases: readonly st
         return
       }
       const rec = json.record as LifecycleRecord | null
-      if (rec === null || rec?.phase === 'archived') return
+      if (rec === null) return
+      if (rec?.phase === 'archived') {
+        archived.add(key)
+        return
+      }
       const moving = rec?.pr !== undefined && key === `@${rec.branch}`
       if (rec?.version !== 1 || !Array.isArray(rec.findings) || (!moving && selectorOf(rec) !== key) || (rec.slug ?? slug).toLowerCase() !== slug) {
         visibility = 'relay unavailable'
@@ -261,7 +301,7 @@ export async function inspectRecords($: Engine, root: string, bases: readonly st
       add({ ...record, slug, relayKey: key }, moving ? 'moving' : 'relay')
     }
     if (selector !== undefined) await read(selector)
-    if (selector === undefined || (selector.startsWith('#') && matches.length === 0 && checked.has(selector))) {
+    if (selector === undefined || (selector.startsWith('#') && checked.has(selector))) {
       const list = await request('', 'list')
       const keys = new Set(live.filter(one => one.relayRev !== undefined).map(keyOf))
       if (Array.isArray(list?.entries)) {
@@ -1514,7 +1554,7 @@ export async function relayLog(
   const mirror = selected ?? await loadRecord($, root, branch)
   const own: RelayLog = { lines: mirror?.log ?? [], dropped: 0 }
   if (mirror === undefined || (selected === undefined && mirror.relayRev === undefined)) return own
-  const found = await sharedOf($, root, mirror)
+  const found = await inspectionRelay($, root, mirror)
   if ('local' in found) return { ...own, unreachable: found.local }
   let unreachable: string | undefined
   const read = async (at: Shared, isMain: boolean): Promise<{ log: RelayLog; record: unknown } | undefined> => {
@@ -1549,8 +1589,8 @@ export async function relayLog(
   const was = before === undefined ? undefined : tombOf(before.record)
   const isMoved = before !== undefined && was !== undefined && `#${was.movedTo}` === found.key && was.lifecycleId === mirror.lifecycleId
   if (isMoved) return { ...here.log, movedFrom: before.log, pr: was.movedTo }
-  if (before?.record !== null) return { ...here.log, unavailable: 'Branch history unavailable: no matching move could be verified.' }
-  return here.log
+  if (before?.record === null) return { ...here.log, unavailable: 'PR events only. If this lifecycle moved from a branch, event totals may be partial.' }
+  return { ...here.log, unavailable: 'Branch history unavailable: no matching move could be verified. PR events only; event totals may be partial.' }
 }
 
 /** How long ago a filing claim was made (a claim with no time counts from 0). */
@@ -1574,7 +1614,7 @@ export async function stuckFilings(
 ): Promise<{ stuck: StuckFiling[]; unreachable?: string }> {
   const mirror = selected ?? await loadRecord($, root, branch)
   if (mirror?.lifecycleId === undefined || (selected === undefined && mirror.relayRev === undefined)) return { stuck: [] }
-  const found = await sharedOf($, root, mirror)
+  const found = await inspectionRelay($, root, mirror)
   if ('local' in found) return { stuck: [], unreachable: found.local }
   const now = await $.clock.now()
   const stuck: StuckFiling[] = []
@@ -1605,7 +1645,7 @@ export async function latestArchive($: Engine, root: string, branch: string): Pr
   const kept = newest === undefined ? undefined : ((await $.store.get(newest)) as LifecycleRecord | undefined)
   const mirror = await loadRecord($, root, branch)
   if (mirror?.relayRev === undefined) return kept
-  const found = await sharedOf($, root, mirror)
+  const found = await inspectionRelay($, root, mirror)
   if ('local' in found) return kept
   let best = { at: newest === undefined ? -Infinity : Number(newest.slice(prefix.length)), record: kept }
   for (const at of found.key.startsWith('#') ? [found, atKey(found, `@${branch}`)] : [found]) {

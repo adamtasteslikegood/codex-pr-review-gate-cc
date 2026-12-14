@@ -460,6 +460,57 @@ async function movesUntil(s: Setup, isStep: (body: Record<string, unknown>) => b
   s.fake.down = false
 }
 
+test('a direct PR hit and a distinct indexed move are ambiguous in status and log', async ($, on) => {
+  const s = setup(on)
+  const { w, fake, $: engine } = s
+  on('env.get', (_$, e) => ({ value: e.name === 'PR_GATE_RELAY_URL' ? URL_ : e.name === 'PR_GATE_RELAY_TOKEN' ? 'adam-token' : undefined }))
+  await saveRecord(engine, seed({ branch: 'other', pr: PR, phase: 'post', lifecycleId: 'direct' }))
+  await saveRecord(engine, seed({ lifecycleId: 'moving' }))
+  await movesUntil(s, body => body.op === 'commit')
+  w.store.clear()
+  fake.calls.length = 0
+  const read = inspect($, w)
+  const list = await read('status')
+  expect(list).toContain('direct')
+  expect(list).toContain('moving')
+  for (const command of ['status #7', 'log #7']) expect(await read(command)).toContain('ambiguous')
+  expect(fake.calls.every(one => ['list', 'read'].includes(String((one.body as { op: string }).op)))).toBe(true)
+})
+
+test('a stale frozen source cannot revive an archived PR while cleanup lags', async ($, on) => {
+  const s = setup(on)
+  const { w, fake, $: engine } = s
+  on('env.get', (_$, e) => ({ value: e.name === 'PR_GATE_RELAY_URL' ? URL_ : e.name === 'PR_GATE_RELAY_TOKEN' ? 'adam-token' : undefined }))
+  await saveRecord(engine, seed())
+  const entry = fake.index.get(SLUG)!.get('@feat/x')!
+  await movesUntil(s, body => body.op === 'commit' && body.from !== undefined)
+  const dest = fake.objects.get(PR_OBJECT)!
+  const archived = { ...recordAt(fake, PR_OBJECT), phase: 'archived', log: [{ at: 3, kind: 'end', text: 'retained archive' }] }
+  fake.objects.set(PR_OBJECT, { ...dest, record: seed({ phase: 'archived' }), archives: [{ at: 4, record: archived }] })
+  fake.index.get(SLUG)!.set('@feat/x', entry)
+  w.store.clear()
+  fake.calls.length = 0
+  const read = inspect($, w)
+  expect(await read('status')).not.toContain('#7')
+  expect(await read('status #7')).not.toContain('moving')
+  expect(await read('log #7')).toContain('retained archive')
+  expect(fake.calls.every(one => ['list', 'read', 'archives'].includes(String((one.body as { op: string }).op)))).toBe(true)
+})
+
+test('after branch retention expires the PR log labels its event totals as partial', async ($, on) => {
+  const { w, fake, $: engine } = setup(on)
+  on('env.get', (_$, e) => ({ value: e.name === 'PR_GATE_RELAY_URL' ? URL_ : e.name === 'PR_GATE_RELAY_TOKEN' ? 'adam-token' : undefined }))
+  await saveRecord(engine, seed())
+  await logEvent(engine, '/repo', 'feat/x', 'stop', 'before opening')
+  await updateRecord(engine, '/repo', 'feat/x', opened(PR), { isPure: true })
+  await logEvent(engine, '/repo', 'feat/x', 'session', 'after opening')
+  fake.objects.delete(OBJECT)
+  w.store.clear()
+  const log = await inspect($, w)('log #7')
+  expect(log).toContain('after opening')
+  expect(log).toContain('event totals may be partial')
+})
+
 for (const step of ['commit', 'moveTo', 'publish', 'moveDone']) {
   test(`inspection after ${step} follows the lifecycle without finishing a move or merging unrelated logs`, async ($, on) => {
     const s = setup(on)

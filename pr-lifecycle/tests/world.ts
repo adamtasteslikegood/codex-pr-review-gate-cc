@@ -49,6 +49,7 @@ export type World = {
     /** The checkout's root, as `rev-parse --show-toplevel` answers it: a second checkout of the same PR has its own (#29). */
     toplevel: string
     origin?: string
+    origins?: Record<string, string>
     worktrees?: string[]
     commands?: string[]
     /** How many `git fetch` calls fail from now on, each with `fetchError` on stderr. */
@@ -718,7 +719,7 @@ export function world(on: On): World {
       w.git.head = ff
       return out('')
     }
-    if (args.startsWith('remote get-url')) return out(w.git.origin ?? 'https://github.com/me/repo.git\n')
+    if (args.startsWith('remote get-url')) return out(w.git.origins?.[e.init?.cwd ?? ''] ?? w.git.origin ?? 'https://github.com/me/repo.git\n')
     return out('')
   }
   on('process.run', async (_$, e) => fake(e))

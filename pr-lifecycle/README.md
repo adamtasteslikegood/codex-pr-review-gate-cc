@@ -683,6 +683,8 @@ The selectors apply only to `status` and `log`. A selector that matches several 
 instead of guessing. A missing match never substitutes the current branch.
 
 `local only` means the records this plugin store can see for the repository, not every checkout.
+Cross-checkout reads require matching origin hosts and repository names. An unrecognized origin stays
+in this checkout; only a verified `github.com` origin can use the relay's hostless keys for inspection.
 Records without a repository name are limited to known worktree roots. With the optional shared store,
 the list can lag a move: try the PR number directly. `no record at this key` means the relay answered the
 exact lookup. `not visible here` means discovery was limited. Relay discovery has one five-second deadline;
@@ -690,7 +692,8 @@ on timeout, the list keeps the local records and the relay results already read.
 Pending local changes are shown separately from the relay's record, without reconciling them.
 A checkout path is a hint, not proof that it still has that head. Relay events belong to an object
 (R106), not to individual lifecycle IDs. The log joins a branch section to a PR only when the move names
-the same lifecycle and PR. Unavailable history is not reconstructed from another branch.
+the same lifecycle and PR. Once the branch object expires, the PR object alone cannot tell a move
+from a direct start. The output identifies PR-only event totals instead of assuming the history is complete.
 
 Waivers, `allow` and `reset` are the person's alone: an agent's or a plugin's
 command run is refused. Each waiver records who, when, head, scope and reason,

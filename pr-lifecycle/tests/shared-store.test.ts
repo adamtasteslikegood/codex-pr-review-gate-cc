@@ -201,6 +201,37 @@ test('inspection shows a pending local head and blockers alongside the relay, wi
   expect(fake.calls.every(one => ['read', 'list', 'filing'].includes(String((one.body as { op: string }).op)))).toBe(true)
 })
 
+test('a non-GitHub or unknown origin does not use a same-slug relay', async ($, on) => {
+  const { w, fake } = setup(on)
+  on('env.get', (_$, e) => ({ value: e.name === 'PR_GATE_RELAY_URL' ? URL_ : e.name === 'PR_GATE_RELAY_TOKEN' ? 'adam-token' : undefined }))
+  const read = inspect($, w)
+  for (const origin of ['https://gitlab.com/me/repo.git', '/tmp/me/repo']) {
+    w.git.origin = origin
+    expect(await read('status #7')).toContain('not visible here')
+    w.store.set(KEY, seed({ pr: 7, phase: 'post', relayRev: 1, slug: SLUG, log: [{ kind: 'end', at: 1, text: 'local event' }] }))
+    expect(await read('log')).toContain('local event')
+    w.store.delete(KEY)
+  }
+  expect(fake.calls).toEqual([])
+})
+
+test('offline discovery prefers the current post-PR mirror to a sibling of the same lifecycle in either order', async ($, on) => {
+  const { w, fake } = setup(on)
+  on('env.get', (_$, e) => ({ value: e.name === 'PR_GATE_RELAY_URL' ? URL_ : e.name === 'PR_GATE_RELAY_TOKEN' ? 'adam-token' : undefined }))
+  fake.down = true
+  const read = inspect($, w)
+  const pre = seed({ root: '/other', slug: SLUG, relayRev: 1 })
+  const post: LifecycleRecord = { ...pre, root: '/repo', phase: 'post', pr: 7, head: 'current-head' }
+  for (const records of [[pre, post], [post, pre]]) {
+    w.store.clear()
+    for (const rec of records) w.store.set(recordKey(rec.root, rec.branch), rec)
+    const text = await read('status')
+    expect(text).toContain('current: #7')
+    expect(text).toContain('current-head')
+    expect(text).not.toContain('--branch feat/x')
+  }
+})
+
 const finding = (id: string, title: string, extra: Partial<Finding> = {}): Finding => ({
   id,
   round: 1,
