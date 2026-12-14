@@ -219,6 +219,43 @@ test('a late disposition between the controller read and installation is not ove
   expect(w.run?.status).not.toBe('running')
 })
 
+test('a targeted Jira retry rechecks the selected lifecycle after writing the description and cleans it up', async ($, on) => {
+  const { a, w, put, enter, resume } = resumeWorld($, on)
+  w.git.roster = '{"jiraProject":"KAN"}'
+  const replacement: LifecycleRecord = { ...a, lifecycleId: 'new', pr: 53 }
+  put({
+    ...a, postStatus: 'awaiting-decision', rounds: [roundOf({ phase: 'post', kind: 'baseline', startHead: a.head, endHead: a.head })],
+    findings: a.findings.map(one => ({
+      ...one, status: 'deferred', isSecurity: true, severity: 'P1', jiraError: 'lost answer',
+      history: [{ status: 'deferred', deferral: 'agreed', by: 'codex', round: 1, at: 1 }],
+    })),
+  })
+  w.afterWrite = () => { put(replacement) }
+  await enter(a)
+  await resume()
+  expect(w.written).toHaveLength(1)
+  expect(w.acli.calls.map(argv => argv[2])).toEqual(['search'])
+  expect(w.files.size).toBe(0)
+  expect(w.stored(recordKey(a.root, a.branch))).toEqual(replacement)
+})
+
+test('the ready-to-post transition cannot demote a replacement selected during the filing-plan read', async ($, on) => {
+  const { a, w, put, enter, resume } = resumeWorld($, on)
+  const key = recordKey(a.root, a.branch)
+  const ready: LifecycleRecord = { ...a, phase: 'ready', postStatus: undefined }
+  const replacement = { ...ready, lifecycleId: 'new', pr: 53 }
+  put(ready)
+  await enter(a)
+  w.git.onRoster = () => {
+    if (!w.store.has(`${key}:owner`)) return
+    w.git.onRoster = undefined
+    put(replacement)
+  }
+  await resume()
+  expect(w.stored(key)).toEqual(replacement)
+  expect(w.run).toBeUndefined()
+})
+
 for (const state of ['MERGED', 'CLOSED']) {
   test(`a targeted poll still closes the same PR when GitHub reports ${state}`, async ($, on) => {
     const { a, w, enter, resume } = resumeWorld($, on)

@@ -232,6 +232,7 @@ export type World = {
   files: Map<string, string>
   /** Every `$.fs.write`, in order, whether removed since or not. */
   written: { path: string; text: string }[]
+  afterWrite?: () => void
   /** `$.fs.write` fails, as a full disk or a missing directory would. */
   isWriteBroken?: boolean
   /** Every toast the mod showed the person, in order. */
@@ -747,6 +748,7 @@ export function world(on: On): World {
   }
   on('fs.write', (_$, e) => {
     write(e.path, e.text)
+    w.afterWrite?.()
     return { value: undefined }
   })
   // The tests' own `$` has no `process`, and the host refuses it to a module that never calls it: this engine stand-in runs the same fake.

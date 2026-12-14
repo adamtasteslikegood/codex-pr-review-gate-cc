@@ -3780,7 +3780,10 @@ export async function advance($: Engine, root: string, branch: string, isResume:
   }
   // A ready record the controller no longer finds ready is back in post-PR review.
   if (next.kind !== 'ready' && rec.phase === 'ready') {
-    await updateRecord($, root, branch, one => (one.phase === 'ready' && decideNext(one).kind !== 'ready' ? { ...one, phase: 'post' } : one), { isPure: true })
+    const demote = (one: LifecycleRecord): LifecycleRecord =>
+      one.phase === 'ready' && decideNext(one).kind !== 'ready' ? { ...one, phase: 'post' } : one
+    await updateRecord($, root, branch, target ? ifStill(demote) : demote, { isPure: true })
+    if (isStale) return advance($, root, branch, isResume, pass, prior)
   }
   const run = await getRun($)
   if (prior && !continues(run, prior)) return
@@ -3962,6 +3965,7 @@ async function fileTicket(
   t: TicketItem,
   pr: number | undefined,
   slug?: string,
+  driver?: RecordKey,
 ): Promise<{ key: string; isFound: boolean; error?: undefined } | { error: string }> {
   const summary = t.title.slice(0, SUMMARY_MAX)
   if (t.isRetry) {
@@ -3996,6 +4000,7 @@ async function fileTicket(
     } catch (e) {
       return { error: `${WRITE_FAILED} to ${path}: ${e instanceof Error ? e.message : String(e)}`.slice(0, 200) }
     }
+    if (driver && !(await boundary($, driver))) throw new StoodDown()
     const made = await acli($, root, [
       'jira', 'workitem', 'create', '--project', project, '--type', 'Bug', '--summary', summary, '--description-file', path, '--label', `security,severity-${t.peak}`, '--json',
     ])
@@ -4350,7 +4355,7 @@ async function fileOnce($: Engine, given: LifecycleRecord, merged: MergeKind | u
     if ((await markSent($, rec, t.id, 'jiraError', TICKET_SENT, t.title.slice(0, SUMMARY_MAX))) !== 'sent') return undefined
     // An action boundary before acli files (Task 8 review): a security-only pass crosses one too.
     if (!(await boundary($, driver ?? rec))) throw new StoodDown()
-    const got = await fileTicket($, rec.root, project, t, rec.pr, rec.slug)
+    const got = await fileTicket($, rec.root, project, t, rec.pr, rec.slug, driver)
     const said =
       got.error === undefined
         ? `${t.id}: ${got.isFound ? `found Jira ${got.key}, filed by an answer acli lost` : `filed Jira ${got.key}`} (security, severity-${t.peak})`
