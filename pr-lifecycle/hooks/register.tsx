@@ -87,8 +87,8 @@ import {
 } from './round'
 import type { Config, RecordKey } from './round'
 import { renderPane } from './pane'
-import { latestArchive, liveRecords, loadRecord, logEvent, relayLog, RelayRefused, stuckFilings, transact, updateRecord, upsertRecord } from './store'
-import type { RelayLine, RelayLog } from './store'
+import { inspectRecords, latestArchive, liveRecords, loadRecord, logEvent, relayLog, RelayRefused, stuckFilings, transact, updateRecord, upsertRecord } from './store'
+import type { Inspection, RelayLine, RelayLog } from './store'
 
 const COMMAND = 'pr-gate'
 // The same state round.ts writes: the engine reads an atom only where this file makes it.
@@ -934,17 +934,8 @@ const onMerged = async ($: Engine, action: PrAction): Promise<void> => {
 const ids = (findings: readonly Finding[]): string => findings.map(one => one.id).join(', ')
 
 /** One line on where the lifecycle stands: phase, budget, baseline, what is open, owed and holding the merge. */
-const statusText = async ($: Engine, run: Run | null): Promise<string> => {
-  // Says where the pane stands too: a surface that places no panes gives its reason here.
-  const pane = await $.ui
-    .open({ id: PANE, title: 'PR lifecycle' })
-    .then(opened => (opened.isPlaced ? ' The pane is open.' : ` The pane is not drawn here: ${opened.reason}`))
-    .catch(() => ' The pane could not be opened.')
-  const top = run === null ? await git($, undefined, ['rev-parse', '--show-toplevel']) : { isOk: true, out: run.root }
-  const branch = run?.branch ?? (top.isOk ? (await git($, top.out, ['rev-parse', '--abbrev-ref', 'HEAD'])).out : '')
-  const rec = top.isOk && branch !== '' ? await loadRecord($, top.out, branch) : undefined
+const statusText = (rec: LifecycleRecord, run: Run | null): string => {
   const live = run === null ? '' : ` The run: ${run.status}, round ${run.round}${run.status === 'running' ? `, ${run.phase}` : ''}.`
-  if (rec === undefined) return `/${COMMAND} has not run${branch === '' ? '' : ` for ${branch}`}.${live}${pane}`
   const standing = rec.phase === 'pre' ? rec.preStatus : rec.phase === 'post' ? rec.postStatus : undefined
   const granted = rec.grants.reduce((sum, one) => sum + one.n, 0)
   const baseline = rec.rounds.filter(one => one.phase === 'post' && one.isCompleted && one.kind === 'baseline').length
@@ -961,8 +952,70 @@ const statusText = async ($: Engine, run: Run | null): Promise<string> => {
   return (
     `${rec.branch} → ${rec.base}: ${rec.phase}${standing === undefined ? '' : ` (${standing})`}${pr}, ` +
     `${usedRounds(rec)}/${rec.allowance + granted} rounds used, baseline ${baseline}/2, ${unresolvedBlockers(rec).length} blocking open, ` +
-    `${verificationOwed(rec).length} owed, ${mergeHolds(rec).length} holding the merge.${settled}${rec.message === undefined ? '' : ` ${rec.message}.`}${live}${pane}`
+    `${verificationOwed(rec).length} owed, ${mergeHolds(rec).length} holding the merge.${settled}${rec.message === undefined ? '' : ` ${rec.message}.`}${live}`
   )
+}
+
+const inspectSelector = (args: string[]): string | undefined => {
+  const [first = '', branch = ''] = args
+  if (args.length === 1 && /^#[1-9]\d*$/.test(first) && Number.isSafeInteger(Number(first.slice(1)))) return first
+  if (args.length !== 2 || first !== '--branch' || /^-|[.\/]$|[\s~^:?*[\\]|\.\.|@\{|^@$/.test(branch)) return undefined
+  if (branch.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.lock'))) return undefined
+  return `@${branch}`
+}
+
+async function inspectText($: Engine, verb: 'status' | 'log', args: string[]): Promise<string> {
+  if (verb === 'log' && args.length === 0) return logText($)
+  const selector = inspectSelector(args)
+  if (args.length > 0 && selector === undefined) return `Usage: /${COMMAND} ${verb} [#41 | --branch feature/a]`
+  const top = await git($, undefined, ['rev-parse', '--show-toplevel'])
+  if (!top.isOk) return `/${COMMAND} ${verb}: not in a git checkout.`
+  const root = top.out
+  const { slug, matches, visibility } = await inspectRecords($, root, config.bases, selector, verb === 'log')
+  const scope = `${slug ?? root} (${visibility})`
+  if (visibility === 'ambiguous repository') return `${scope}: use a checkout with a known origin to select a lifecycle.`
+  const branch = (await git($, root, ['rev-parse', '--abbrev-ref', 'HEAD'])).out
+  const current = (one: Inspection) => one.checkout === root && one.record.branch === branch
+  const label = (one: Inspection) => {
+    const rec = one.record
+    const target = rec.pr === undefined ? `--branch ${rec.branch}` : `#${rec.pr} ${rec.branch}`
+    const state = rec.phase === 'post' ? rec.postStatus : rec.phase === 'pre' ? rec.preStatus : undefined
+    const pending = one.pending.map(local =>
+      `\n  Pending local changes in ${local.root}: ${local.head.slice(0, 12)}, ${local.phase}, ${usedRounds(local)} rounds used, ` +
+      `${unresolvedBlockers(local).length} blocking open (not reconciled).`,
+    )
+    return `${current(one) ? 'current: ' : ''}${target} → ${rec.base}: ${rec.phase}${state === undefined ? '' : ` (${state})`}, ` +
+      `${rec.head.slice(0, 12)}, ${rec.lifecycleId ?? 'legacy'}, ${one.source}${one.checkout === undefined ? '' : ` ${one.checkout}`}${pending.join('')}`
+  }
+  matches.sort((a, b) => (a.record.pr ?? Infinity) - (b.record.pr ?? Infinity) || label(a).localeCompare(label(b)))
+  const [only] = matches
+  if (selector !== undefined) {
+    if (only === undefined) {
+      const miss = visibility === 'exact relay key' ? 'no record at this key; the index can lag a move' : 'not visible here'
+      return `${scope}: ${args.join(' ')}: ${miss}.${verb === 'log' ? ' History unavailable.' : ''}`
+    }
+    if (matches.length > 1) return `${scope}: ${args.join(' ')} is ambiguous. Check the checkout and lifecycle id:\n${matches.map(label).join('\n')}`
+    const rec = only.record
+    const header = `${scope}: ${label(only)}\n`
+    if (verb === 'status') return header + statusText(rec, null)
+    const shared = only.source === 'relay' || only.source === 'moving'
+    const log = shared ? await relayLogText($, { root, branch: rec.branch }, rec)
+      : !rec.log?.length ? [...logHead(rec, rec.phase === 'archived', []), 'Event history unavailable for this record.'].join('\n')
+      : logSummary(rec, rec.phase === 'archived')
+    const pending = only.pending.filter(local => local.log?.length).map(local => `Pending local log in ${local.root}:\n${logSummary(local, false)}`)
+    return [`${header}/${COMMAND} log: ${log}`, ...pending].join('\n')
+  }
+  const pane = await $.ui
+    .open({ id: PANE, title: 'PR lifecycle' })
+    .then(opened => (opened.isPlaced ? ' The pane is open.' : ` The pane is not drawn here: ${opened.reason}`))
+    .catch(() => ' The pane could not be opened.')
+  const lines = [scope, ...matches.map(label)]
+  if (only === undefined) lines.push('No live lifecycle visible here.')
+  if (only !== undefined && matches.length === 1 && current(only)) {
+    const run = await getRun($)
+    lines.push(statusText(only.record, run?.root === root && run.branch === branch ? run : null))
+  }
+  return [...lines, pane.trim()].join('\n')
 }
 
 const FINDING_ID = /^[RG]\d+-\d+$/
@@ -1017,7 +1070,13 @@ async function logText($: Engine): Promise<string> {
   const here = await hereOf($)
   if (here === undefined) return `/${COMMAND} log: not on a branch of a git checkout.`
   const live = await loadRecord($, here.root, here.branch)
-  const rec = live !== undefined && live.phase !== 'archived' ? live : await latestArchive($, here.root, here.branch)
+  let rec: LifecycleRecord | undefined
+  try {
+    rec = live !== undefined && live.phase !== 'archived' ? live : await latestArchive($, here.root, here.branch)
+  } catch (error) {
+    if (!(error instanceof RelayRefused)) throw error
+    return `/${COMMAND} log: The relay refused this checkout. History unavailable.`
+  }
   if (rec === undefined) return `/${COMMAND} log: there is no lifecycle for ${here.branch}.`
   // A record on the relay (#29 Part B): its run log is the relay's, across a move, with who wrote each line and the stuck filings.
   if (rec === live && live.relayRev !== undefined) return `/${COMMAND} log: ${await relayLogText($, here, live)}`
@@ -1032,10 +1091,10 @@ const relayLine = (one: RelayLine): string =>
 async function relayLogText($: Engine, here: { root: string; branch: string }, live: LifecycleRecord): Promise<string> {
   let log: Awaited<ReturnType<typeof relayLog>>
   try {
-    log = await relayLog($, here.root, here.branch)
+    log = await relayLog($, here.root, here.branch, live)
   } catch (error) {
     if (!(error instanceof RelayRefused)) throw error
-    return `${logSummary(live, false)}\nThe relay refused this checkout (${error.message}): this is the local log.`
+    return `${logHead(live, false, []).join('\n')}\nThe relay refused this checkout. Event history unavailable.`
   }
   const all = [...(log.movedFrom?.lines ?? []), ...log.lines]
   const lines = logHead(live, false, all)
@@ -1043,14 +1102,16 @@ async function relayLogText($: Engine, here: { root: string; branch: string }, l
     ...(one.dropped > 0 ? [`${one.dropped} earlier lines dropped`] : []),
     ...one.lines.slice(-15).map(relayLine),
   ]
-  if (all.length === 0 && log.unreachable === undefined) lines.push('No events logged: the record is from before 1.3.0.')
-  else if (log.movedFrom === undefined) lines.push('Last events:', ...section(log))
-  else lines.push('Last events:', `branch ${here.branch}`, ...section(log.movedFrom), `PR #${log.pr ?? live.pr ?? '?'}`, ...section(log))
-  if (log.unreachable !== undefined) lines.push(`The relay was unreachable (${log.unreachable}): this is the local log.`)
+  if (all.length === 0) lines.push('No events available for this lifecycle.')
+  else if (log.unreachable === undefined) lines.push('Relay events are per object and can include earlier uses of the same key.')
+  if (all.length > 0 && log.movedFrom === undefined) lines.push('Last events:', ...section(log))
+  else if (log.movedFrom !== undefined) lines.push('Last events:', `branch ${here.branch}`, ...section(log.movedFrom), `PR #${log.pr ?? live.pr ?? '?'}`, ...section(log))
+  if (log.unavailable !== undefined) lines.push(log.unavailable)
+  if (log.unreachable !== undefined) lines.push(`The relay was unreachable (${log.unreachable}): only events saved on the record are shown.`)
   else {
     try {
       const { config: settings } = await configFor($, here.root, live.base)
-      const probe = await stuckFilings($, here.root, here.branch, settings.stepTimeoutMs)
+      const probe = await stuckFilings($, here.root, here.branch, settings.stepTimeoutMs, live)
       if (probe.stuck.length > 0) {
         lines.push(
           'stuck filings (known findings only)',
@@ -1089,9 +1150,8 @@ async function logCommand($: Engine, args: string, reply: string, origin: string
  */
 const runCommand = async ($: Engine, args: string, origin: string): Promise<string> => {
   const [verb = '', ...rest] = args.trim().split(/\s+/)
+  if (verb === 'status' || verb === 'log') return inspectText($, verb, rest)
   const run = await getRun($)
-  if (verb === 'status') return statusText($, run)
-  if (verb === 'log') return logText($)
   if (verb === 'stop') {
     if (run === null || run.status !== 'running') return `/${COMMAND} is not running.`
     if (isPerson(origin)) await claimRecord($, run.root, run.branch)
@@ -1462,8 +1522,8 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'pr-gate',
-      description: "Run /pr-gate: pre-PR Codex review, then the PR's own reviews, under one budget (start, status, log, stop, resume, waive, allow, reset)",
-      argumentHint: '[base] | status | log | stop | resume | waive pre|post|[<branch>:]<id> <reason> | allow <n> <reason> | reset',
+      description: 'Run pre- and post-PR review under one budget. Status lists visible records only; the optional relay index can lag.',
+      argumentHint: '[base] | status|log [#41 | --branch feature/a] | stop | resume | waive pre|post|[<branch>:]<id> <reason> | allow <n> <reason> | reset',
       immediate: true,
     })
     setSession(e.isInteractive)

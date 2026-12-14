@@ -26,7 +26,7 @@ import type { Finding, LifecycleRecord } from '../types'
 import { PRINCIPALS } from './contract'
 import { bodyText, fakeRelay, HEADERS_OF } from './relay-fake'
 import type { FakeRelay } from './relay-fake'
-import { createPr, done, review, turn, world } from './world'
+import { createPr, done, inspect, review, turn, world } from './world'
 import type { World } from './world'
 
 // #29 Part B, Task 7 (R103, R106): a pre-PR record moves from its branch's object to its PR's; the run log, discovery and archives
@@ -458,6 +458,87 @@ async function movesUntil(s: Setup, isStep: (body: Record<string, unknown>) => b
   await updateRecord(s.$, '/repo', 'feat/x', opened(PR), { isPure: true })
   s.onSend.fn = undefined
   s.fake.down = false
+}
+
+test('a direct PR hit and a distinct indexed move are ambiguous in status and log', async ($, on) => {
+  const s = setup(on)
+  const { w, fake, $: engine } = s
+  on('env.get', (_$, e) => ({ value: e.name === 'PR_GATE_RELAY_URL' ? URL_ : e.name === 'PR_GATE_RELAY_TOKEN' ? 'adam-token' : undefined }))
+  await saveRecord(engine, seed({ branch: 'other', pr: PR, phase: 'post', lifecycleId: 'direct' }))
+  await saveRecord(engine, seed({ lifecycleId: 'moving' }))
+  await movesUntil(s, body => body.op === 'commit')
+  w.store.clear()
+  fake.calls.length = 0
+  const read = inspect($, w)
+  const list = await read('status')
+  expect(list).toContain('direct')
+  expect(list).toContain('moving')
+  for (const command of ['status #7', 'log #7']) expect(await read(command)).toContain('ambiguous')
+  expect(fake.calls.every(one => ['list', 'read'].includes(String((one.body as { op: string }).op)))).toBe(true)
+})
+
+test('a stale frozen source cannot revive an archived PR while cleanup lags', async ($, on) => {
+  const s = setup(on)
+  const { w, fake, $: engine } = s
+  on('env.get', (_$, e) => ({ value: e.name === 'PR_GATE_RELAY_URL' ? URL_ : e.name === 'PR_GATE_RELAY_TOKEN' ? 'adam-token' : undefined }))
+  await saveRecord(engine, seed())
+  const entry = fake.index.get(SLUG)!.get('@feat/x')!
+  await movesUntil(s, body => body.op === 'commit' && body.from !== undefined)
+  const dest = fake.objects.get(PR_OBJECT)!
+  const archived = { ...recordAt(fake, PR_OBJECT), phase: 'archived', log: [{ at: 3, kind: 'end', text: 'retained archive' }] }
+  fake.objects.set(PR_OBJECT, { ...dest, record: seed({ phase: 'archived' }), archives: [{ at: 4, record: archived }] })
+  fake.index.get(SLUG)!.set('@feat/x', entry)
+  w.store.clear()
+  fake.calls.length = 0
+  const read = inspect($, w)
+  expect(await read('status')).not.toContain('#7')
+  expect(await read('status #7')).not.toContain('moving')
+  expect(await read('log #7')).toContain('retained archive')
+  expect(fake.calls.every(one => ['list', 'read', 'archives'].includes(String((one.body as { op: string }).op)))).toBe(true)
+})
+
+test('after branch retention expires the PR log labels its event totals as partial', async ($, on) => {
+  const { w, fake, $: engine } = setup(on)
+  on('env.get', (_$, e) => ({ value: e.name === 'PR_GATE_RELAY_URL' ? URL_ : e.name === 'PR_GATE_RELAY_TOKEN' ? 'adam-token' : undefined }))
+  await saveRecord(engine, seed())
+  await logEvent(engine, '/repo', 'feat/x', 'stop', 'before opening')
+  await updateRecord(engine, '/repo', 'feat/x', opened(PR), { isPure: true })
+  await logEvent(engine, '/repo', 'feat/x', 'session', 'after opening')
+  fake.objects.delete(OBJECT)
+  w.store.clear()
+  const log = await inspect($, w)('log #7')
+  expect(log).toContain('after opening')
+  expect(log).toContain('event totals may be partial')
+})
+
+for (const step of ['commit', 'moveTo', 'publish', 'moveDone']) {
+  test(`inspection after ${step} follows the lifecycle without finishing a move or merging unrelated logs`, async ($, on) => {
+    const s = setup(on)
+    const { w, fake, $: engine } = s
+    on('env.get', (_$, e) => ({ value: ({ PR_GATE_RELAY_TOKEN: 'adam-token', PR_GATE_RELAY_URL: URL_ } as Record<string, string>)[e.name] }))
+    await saveRecord(engine, seed())
+    await logEvent(engine, '/repo', 'feat/x', 'session', 'before move')
+    const entry = fake.index.get(SLUG)!.get('@feat/x')!
+    await movesUntil(s, body => step === 'publish' ? body.op === 'commit' && body.from !== undefined : body.op === step)
+    fake.index.get(SLUG)!.set('@feat/x', entry)
+    if (step === 'moveDone') fake.index.get(SLUG)!.delete('#7')
+    w.store.clear()
+    fake.calls.length = 0
+    const read = inspect($, w)
+    const list = await read('status')
+    expect(list.split(entry.lifecycleId)).toHaveLength(2)
+    expect(list).toContain('#7')
+    expect(await read('log #7')).toContain('before move')
+    expect(await read('status --branch feat/x')).not.toContain(entry.lifecycleId)
+    if (step === 'moveDone') {
+      const source = fake.objects.get(OBJECT)!
+      fake.objects.set(OBJECT, { ...source, record: seed(), movedTo: undefined })
+      const log = await read('log #7')
+      expect(log).not.toContain('before move')
+      expect(log).toContain('Branch history unavailable')
+    }
+    expect(fake.calls.every(one => ['read', 'list', 'archives', 'filing'].includes(String((one.body as { op: string }).op)))).toBe(true)
+  })
 }
 
 test('a mismatched tombstone on the commit path stands down, and the relay is unchanged', async (_t, on) => {
