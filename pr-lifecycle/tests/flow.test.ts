@@ -1622,6 +1622,92 @@ test('allow adds rounds but settles no deferral: the record stays awaiting, and 
   expect(w.prompts.at(-1)).toContain('Their options:')
 })
 
+test('waive post refuses a hold still in live triage without ending the review or prompting the agent', async ($, on) => {
+  const w = world(on)
+  await toTriage($, w)
+  const run = await runOf(w)
+  expect(run.findings.find(one => one.id === 'G2-1')?.isSecurity).toBe(true)
+  expect((await recordOf(w)).findings).toEqual([])
+  const prompts = w.prompts.length
+  const post = await say($, 'waive post reviewed by hand')
+  expect(post.text).toContain('/pr-gate waive G2-1 <reason>')
+  expect(post.text).toContain('No post waiver was recorded.')
+  await w.clock.advance(1000)
+  expect((await recordOf(w)).waivers).toEqual([])
+  expect((await runOf(w)).id).toBe(run.id)
+  expect((await runOf(w)).status).toBe('running')
+  expect((await runOf(w)).phase).toBe('triage')
+  expect(w.prompts).toHaveLength(prompts)
+})
+
+test('waive post sees a hold that reaches triage during the PR read', async ($, on) => {
+  const w = world(on)
+  w.git.roster = roster
+  await toPost($, w)
+  w.gh.onPrView = async () => {
+    w.gh.onPrView = undefined
+    w.gh.comments = [inline(11, '**P1** security finding', w.gh.prHead)]
+    w.gh.reviews = covers(w.gh.prHead)
+    await w.clock.advance(30_000)
+  }
+  const post = await say($, 'waive post reviewed by hand')
+  expect(post.text).toContain('/pr-gate waive G2-1 <reason>')
+  expect((await recordOf(w)).waivers).toEqual([])
+  expect((await runOf(w)).phase).toBe('triage')
+})
+
+test('waive post checks the locked record even when live triage has no hold', async ($, on) => {
+  const w = world(on)
+  await toTriage($, w, '**P1** the counter is incorrect')
+  w.gh.onPrView = async () => {
+    const findings = (await runOf(w)).findings.map(one => ({ ...one, isSecurity: true }))
+    w.store.set(KEY, { ...await recordOf(w), findings })
+  }
+  const post = await say($, 'waive post reviewed by hand')
+  expect(post.text).toContain('/pr-gate waive G2-1 <reason>')
+  expect((await recordOf(w)).waivers).toEqual([])
+  expect((await runOf(w)).phase).toBe('triage')
+})
+
+test('waive post during non-security triage still covers the PR head and tells the agent once', async ($, on) => {
+  const w = world(on)
+  await toTriage($, w, '**P1** the counter is incorrect')
+  const prompts = w.prompts.length
+  const post = await say($, 'waive post reviewed by hand')
+  expect(post.text).toContain('waived post-PR review')
+  expect((await recordOf(w)).waivers.map(one => [one.scope, one.head])).toEqual([['post', w.gh.prHead]])
+  expect((await runOf(w)).status).toBe('waived')
+  await w.clock.advance(1000)
+  expect(w.prompts).toHaveLength(prompts + 1)
+  expect(w.prompts.at(-1)).toContain('the person waived post-PR review')
+})
+
+test('waive post does not use or end live triage on another branch', async ($, on) => {
+  const w = world(on)
+  await toTriage($, w)
+  w.git.branch = 'feat/y'
+  w.gh.headRef = 'feat/y'
+  w.gh.pr = 2
+  expect((await say($, 'waive post reviewed by hand')).text).toContain('waived post-PR review for feat/y')
+  expect((await recordOf(w)).waivers).toEqual([])
+  expect((await runOf(w)).phase).toBe('triage')
+})
+
+test('waive post does not apply to a fresh lifecycle started during the PR read', async ($, on) => {
+  const w = world(on)
+  await toTriage($, w, 'nit: rename this')
+  w.gh.onPrView = async () => {
+    w.gh.onPrView = undefined
+    await say($, 'reset')
+    await say($, '')
+  }
+  const post = await say($, 'waive post reviewed by hand')
+  expect((await recordOf(w)).generation).toBe(1)
+  expect((await recordOf(w)).waivers).toEqual([])
+  expect((await runOf(w)).status).toBe('running')
+  expect(post.text).not.toContain('waived post-PR review')
+})
+
 test('a deferred security P1 is released only by a waiver naming it, not by waive post', async ($, on) => {
   const w = world(on)
   await toAwaiting($, w, '**P1** SQL injection', { isSecurity: true })
