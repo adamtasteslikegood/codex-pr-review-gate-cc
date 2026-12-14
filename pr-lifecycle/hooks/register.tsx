@@ -76,6 +76,7 @@ import {
   PANE,
   patch,
   prStateOf,
+  reserveRunWrite,
   resumeQueued,
   say,
   securityBlockedIds,
@@ -1448,6 +1449,9 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
         live?.resumeTarget?.lifecycleId !== expected?.resumeTarget?.lifecycleId) return changed
     if (live && (!current || (current.phase !== 'post' && current.phase !== 'ready') || live.base !== current.base ||
         (live.resumeTarget && !matchesResume(live.resumeTarget, current)))) return changed
+    if (live?.pending.some(one => one.answer !== undefined)) {
+      return `/${COMMAND}: wait until the completed answer is classified or discarded, then retry. No post waiver was recorded.`
+    }
     if (!current || current.phase === 'archived') return undefined
     const security = securityHolds(current)
     if (security.length === 0 && live) security.push(...securityHolds({ findings: live.findings, waivers: current.waivers }))
@@ -1479,9 +1483,13 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
   if (stored?.relayRev !== undefined) {
     refusal = await transact($, root, branch, async tx => recheckPost(await tx.load()))
     if (refusal !== undefined) return refusal
-    if (!(await claimRecord($, root, branch))) return changed
+    if (!(await claimRecord($, root, branch, { postWaiver: 'shared' }))) {
+      return `/${COMMAND}: ${heldNoteOf() ?? 'shared ownership could not be confirmed'}. Wait for ownership and retry. No post waiver was recorded.`
+    }
   }
-  const waived = await upsertRecord($, root, branch, async one => {
+  let releaseWrite: (() => void) | undefined
+  const savePost = () => upsertRecord($, root, branch, async one => {
+    if (expected) releaseWrite = await reserveRunWrite()
     refusal = await recheckPost(one)
     if (refusal !== undefined) return undefined
     const base =
@@ -1507,10 +1515,14 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
     if (isKeptBy(error) || await isStoodDownBy($, { root, branch }, error)) return undefined
     throw error
   })
-  if (!waived) return refusal ?? changed
-  if (stored?.relayRev === undefined) await take()
-  // The review the waiver settles stops collecting, as a pre waiver ends a pre run (R62).
-  if (expected) await finish($, expected.id, 'waived', `Waived: ${reason}`)
+  try {
+    if (!(await savePost())) return refusal ?? changed
+    if (stored?.relayRev === undefined) await claimRecord($, root, branch, { postWaiver: 'local' })
+    // The review the waiver settles stops collecting, as a pre waiver ends a pre run (R62).
+    if (expected) await finish($, expected.id, 'waived', `Waived: ${reason}`, false, false, releaseWrite)
+  } finally {
+    releaseWrite?.()
+  }
   const after = await loadRecord($, root, branch)
   const standing = after !== undefined && pr !== undefined ? await gatherStanding($, after, pr) : undefined
   const method = (await configFor($, root, pr?.baseRefName ?? after?.base ?? '')).config.mergeMethod
@@ -1627,7 +1639,7 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'pr-gate',
-      description: 'Run review under one budget. Shared resume #N waits for ownership and a confirmed heartbeat. The relay index can lag.',
+      description: 'Run review under one budget. Waive post waits for classification and ownership. Shared resume #N needs a confirmed heartbeat. The relay index can lag.',
       argumentHint: '[base] | status|log [#41 | --branch feature/a] | stop | resume [#41 | base] | waive pre|post|[<branch>:]<id> <reason> | allow <n> <reason> | reset',
       immediate: true,
     })

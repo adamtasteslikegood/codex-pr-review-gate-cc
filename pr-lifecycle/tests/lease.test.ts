@@ -426,6 +426,28 @@ test('waive post leaves a renewed shared lease intact on late refusal (R118)', {
   expect((w.stored(KEY) as LifecycleRecord).waivers).toEqual([])
 })
 
+test('waive post requires a confirmed shared claim and accepts a retry by the owner (R118)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen } = relayed(on)
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'PASS')))
+  await $.tool.call(createPr)
+  const send = fake.fetch
+  fake.fetch = async (url, init) => {
+    const body = JSON.parse(bodyText(init) ?? '{}') as { op?: string }
+    if (body.op === 'claim' || body.op === 'take') throw new Error('offline')
+    return send(url, init)
+  }
+  const from = seen.length
+  expect((await say($, 'waive post reviewed by hand')).text).toContain('retry')
+  expect((w.stored(KEY) as LifecycleRecord).waivers).toEqual([])
+  expect(w.run?.status).toBe('running')
+  fake.fetch = send
+  expect((await say($, 'waive post reviewed by hand')).text).toContain('waived post-PR review')
+  expect(seen.slice(from).filter(one => ['claim', 'take'].includes(one.op)).map(one => one.op)).toEqual(['claim'])
+  expect((w.stored(KEY) as LifecycleRecord).waivers).toHaveLength(1)
+  expect(w.run?.status).toBe('waived')
+})
+
 test('waive post checks a stale mirror against the shared record before taking the lease', { timeoutMs: 15_000 }, async ($, on) => {
   const { w, fake, seen } = relayed(on)
   await toPostOutbox($, w)

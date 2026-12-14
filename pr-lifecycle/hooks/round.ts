@@ -459,15 +459,17 @@ export async function sessionIdOf($: Engine): Promise<string> {
  * lease, which only the same principal may while it is live, and a headless one claims it; a 423 is false, and `heldNoteOf` says who
  * holds it until when. A relay that refuses this checkout is false too: it stands down, never falls back.
  */
-export async function claimRecord($: Engine, root: string, branch: string, selection?: Selection): Promise<boolean> {
+export async function claimRecord($: Engine, root: string, branch: string, request?: Selection | { postWaiver: 'local' | 'shared' }): Promise<boolean> {
   heldNote = undefined
+  const selection = request && 'target' in request ? request : undefined
+  const postWaiver = request && 'postWaiver' in request ? request.postWaiver : undefined
   const now = await $.clock.now()
   const id = await sessionIdOf($)
   const before = await ownerOf($, root, branch)
   if (selection && (!matchesResume(selection.target, await loadRecord($, root, branch)) || before?.sessionId !== selection.driver)) return false
   if (!isInteractive && isHeldByOther(before, id, now)) return false
-  const requireRelay = selection?.target.isShared === true
-  const lease = await setOwner($, root, branch, { sessionId: id, beatAt: now }, { isTake: isInteractive && !requireRelay, requireRelay })
+  const requireRelay = selection?.target.isShared === true || postWaiver === 'shared'
+  const lease = await setOwner($, root, branch, { sessionId: id, beatAt: now }, { isTake: isInteractive && !requireRelay && !postWaiver, requireRelay })
   if (requireRelay && ('down' in lease || 'local' in lease)) {
     heldNote = 'the relay could not confirm ownership'
     return false
@@ -747,18 +749,33 @@ async function isRunning($: Engine, id: string): Promise<boolean> {
   return live !== null && live.id === id && live.status === 'running'
 }
 
+let runWrites = Promise.resolve()
+
+export async function reserveRunWrite(): Promise<() => void> {
+  const prior = runWrites
+  let release!: () => void
+  runWrites = new Promise<void>(resolve => { release = resolve })
+  await prior
+  return release
+}
+
 /**
  * Applies a change to the run in flight; a run that ended or was replaced is left alone, and null comes back for it (final review
  * M2), so a caller's `after === null` also catches a run stopped or waived since it was read.
  */
-export async function patch($: Engine, id: string, change: (run: Run) => Run): Promise<Run | null> {
+export async function patch($: Engine, id: string, change: (run: Run) => Run, reserved?: () => void): Promise<Run | null> {
+  const release = reserved ?? await reserveRunWrite()
   let after: Run | null = null
-  await update($, runAtom, run => {
-    const isOurs = run !== null && run !== undefined && run.id === id && run.status === 'running'
-    after = isOurs ? change(run) : null
-    return isOurs ? after : (run ?? null)
-  })
-  return after
+  try {
+    await update($, runAtom, run => {
+      const isOurs = run !== null && run !== undefined && run.id === id && run.status === 'running'
+      after = isOurs ? change(run) : null
+      return isOurs ? after : (run ?? null)
+    })
+    return after
+  } finally {
+    release()
+  }
 }
 
 /** Sets the closing "open PR" step of the run shown, running or not. */
@@ -1159,7 +1176,9 @@ async function requeueMidTurn($: Engine, run: Run, now: number): Promise<boolean
  * Ends the run in flight. It opens no pull request (the controller decides that); it writes
  * where the branch's next Codex effort starts onto the record. Returns the ended run, or null.
  */
-export async function finish($: Engine, id: string, status: RunStatus, message: string, hasTimedOut = false, willPrompt = false): Promise<Run | null> {
+export async function finish(
+  $: Engine, id: string, status: RunStatus, message: string, hasTimedOut = false, willPrompt = false, reserved?: () => void,
+): Promise<Run | null> {
   const now = await $.clock.now()
   const isOpenable = status === 'passed' || status === 'exhausted' || status === 'waived'
   // A stop mid-round is an attempt: its effort and its findings are kept.
@@ -1186,7 +1205,7 @@ export async function finish($: Engine, id: string, status: RunStatus, message: 
             : step,
       ),
     }
-  })
+  }, reserved)
   stopTicker()
   isLive = false
   if (!isEnded || run === null) return null
