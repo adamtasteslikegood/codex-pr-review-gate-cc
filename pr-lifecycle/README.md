@@ -730,6 +730,8 @@ On a shared review, run the command in a checkout with the PR's mirror. It claim
 taking it from another session, even your own.
 If another session holds it or ownership cannot be confirmed, wait for release or expiry and reconnect
 if needed, then retry. A refusal after a claim leaves the lease to expire rather than risking a newer lease.
+If the relay does not confirm the waiver write, the command reports it as pending and pauses the review
+without a merge instruction. After reconnecting, check `/pr-gate status` and resume the review.
 
 A PR merged or closed outside the gate ends its lifecycle the same way: when a
 poll, the triage step, a session start, `/pr-gate` or `resume` reads it merged

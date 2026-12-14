@@ -1519,7 +1519,30 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
     throw error
   })
   try {
-    if (!(await savePost())) return refusal ?? changed
+    const written = await savePost()
+    if (!written) return refusal ?? changed
+    const saved = await loadRecord($, root, branch)
+    if (written.relayRev !== undefined || stored?.relayRev !== undefined || saved?.relayRev !== undefined) {
+      if (!saved || saved.lifecycleId !== written.lifecycleId || saved.generation !== written.generation || saved.pr !== written.pr ||
+          saved.phase === 'archived') return `/${COMMAND}: the review changed before confirmation. Check /${COMMAND} status.`
+      const waiver = saved.waivers[written.waivers.length - 1]
+      if (saved.relayRev === undefined || saved.relayRev <= (written.relayRev ?? 0) ||
+          waiver?.scope !== 'post' || waiver.at !== now || waiver.head !== at || waiver.by !== origin || waiver.reason !== reason) {
+        const message = `Waiver pending relay confirmation. Check /${COMMAND} status after reconnecting, then resume the review.`
+        if (expected) {
+          const stopped = await patch($, expected.id, one => ({
+            ...one, status: 'stopped', phase: 'done', message, pending: [], activity: '', outbox: undefined,
+            steps: one.steps.map(step => step.state === 'running' ? { ...step, state: 'skipped' } : step),
+          }), releaseWrite)
+          if (stopped) {
+            dropQueued(stopped)
+            setLive(false)
+            $.ui.status(undefined)
+          }
+        }
+        return message
+      }
+    }
     if (stored?.relayRev === undefined) await claimRecord($, root, branch, { postWaiver: 'local' })
     // The review the waiver settles stops collecting, as a pre waiver ends a pre run (R62).
     if (expected) await finish($, expected.id, 'waived', `Waived: ${reason}`, false, false, releaseWrite)
