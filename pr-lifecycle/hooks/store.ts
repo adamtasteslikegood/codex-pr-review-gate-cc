@@ -9,7 +9,7 @@ import type { EngineInterface } from 'claude-code'
 
 import { slugOf } from './core'
 import { newLifecycleId, securityHolds } from './lifecycle'
-import { keyPath, leaseSecret, NO_CREDENTIAL, NOT_PINNED, relayAt, relayCall, RELAY_TIMEOUT_MS, sharedStoreOf } from './relay'
+import { keyPath, leaseSecret, NO_CREDENTIAL, NOT_PINNED, relayAt, relayCall, relayOf, RELAY_TIMEOUT_MS, sharedStoreOf } from './relay'
 import type { Relay, RelayAnswer, SharedStore } from './relay'
 import type { Finding, LifecycleRecord, LogEntry, Waiver } from '../types'
 
@@ -677,14 +677,18 @@ async function setPending($: Engine, root: string, branch: string, isPending: bo
 }
 
 /** The mirror of the relay's record at `rev` of the object `key`, written as it is (no `updatedAt` of its own). */
-async function writeMirror($: Engine, rec: LifecycleRecord, rev: number, key: string): Promise<void> {
+async function writeMirror($: Engine, rec: LifecycleRecord, rev: number, { key, relay }: Shared): Promise<void> {
   await $.store.set(recordKey(rec.root, rec.branch), { ...rec, relayRev: rev, relayKey: key })
   const posts = rec.waivers.filter(one => one.scope === 'post')
-  if (posts.length > 0) await $.store.set(postKey(rec), { scope: postScope(rec), rev, key, posts: posts.map(postId) })
+  if (posts.length > 0) await $.store.set(postKey(rec), { authority: postAuthority(relay), scope: postScope(rec), rev, key, posts: posts.map(postId) })
 }
 
-type PostReceipt = { scope: string; rev: number; key: string; posts: string[]; conflict?: boolean }
+type PostReceipt = { authority: string; scope: string; rev: number; key: string; posts: string[]; conflict?: boolean }
 type PostProof = 'confirmed' | 'missing' | 'conflict'
+const postAuthority = (relay: Relay): string => {
+  const url = new URL(relay.url)
+  return JSON.stringify([url.origin, url.pathname, relay.aud])
+}
 const postKey = (rec: LifecycleRecord): string => `${recordKey(rec.root, rec.branch)}:relay-post`
 const postScope = (rec: LifecycleRecord): string => JSON.stringify([rec.slug, rec.branch, rec.pr, rec.base, rec.lifecycleId])
 const postId = (one: Waiver): string => JSON.stringify([one.scope, one.head, one.by, one.at, one.reason])
@@ -698,8 +702,8 @@ export async function confirmMergePost($: Engine, rec: LifecycleRecord, pr: numb
   const scope = postScope(rec)
   const key = keyOf(rec)
   const posts = rec.waivers.filter(one => one.scope === 'post' && one.head === head).map(postId)
-  const shared = await sharedOf($, root, rec)
-  const answer = 'local' in shared ? undefined : await relayCall($, shared.relay, shared.path, { op: 'read' })
+  const relay = await relayOf($, root, rec.base)
+  const answer = 'local' in relay ? undefined : await relayCall($, relay, keyPath(rec.slug, key), { op: 'read' })
   return lockRecord(root, branch, async () => {
     const latest = await loadRecord($, root, branch)
     if (!latest || postScope(latest) !== scope || keyOf(latest) !== key || latest.relayRev !== relayRev ||
@@ -707,8 +711,10 @@ export async function confirmMergePost($: Engine, rec: LifecycleRecord, pr: numb
       JSON.stringify(latest.findings) !== JSON.stringify(rec.findings)) return 'conflict'
     const kept = await $.store.get(postKey(rec)) as PostReceipt | undefined
     const receipt = kept?.scope === scope && kept.rev === relayRev && kept.key === key ? kept : undefined
-    const acknowledged = receipt !== undefined && posts.some(id => receipt.posts.includes(id))
-    if (!answer || 'down' in answer) return receipt?.conflict ? 'conflict' : acknowledged ? 'confirmed' : 'missing'
+    if (!answer || 'local' in relay) return receipt?.conflict ? 'conflict' : 'missing'
+    const authority = postAuthority(relay)
+    const acknowledged = receipt?.authority === authority && posts.some(id => receipt.posts.includes(id))
+    if ('down' in answer) return receipt?.conflict ? 'conflict' : acknowledged ? 'confirmed' : 'missing'
     if ('refused' in answer || answer.status !== 200) return 'conflict'
     const { rev, record } = answer.json
     const remote = record as LifecycleRecord | null
@@ -720,7 +726,7 @@ export async function confirmMergePost($: Engine, rec: LifecycleRecord, pr: numb
       const sent = redact(rec).waivers.filter(one => one.scope === 'post' && one.head === head).map(postId)
       if (remote.waivers.some(one => sent.includes(postId(one)))) return 'confirmed'
     }
-    if (!matches || acknowledged) await $.store.set(postKey(rec), { scope, rev: relayRev, key, posts: [], conflict: !matches })
+    if (!matches || acknowledged) await $.store.set(postKey(rec), { authority, scope, rev: relayRev, key, posts: [], conflict: !matches })
     return matches ? 'missing' : 'conflict'
   })
 }
@@ -1091,7 +1097,7 @@ async function relayTx<T>(
       owed = local
     } else if (local === undefined) {
       loaded = { ...restore(remoteRec, undefined), root, branch, relayRev: rev, relayKey: shared.key }
-      await writeMirror($, loaded, rev, shared.key)
+      await writeMirror($, loaded, rev, shared)
     } else if (local.relayRev === undefined || (isPending && localRev !== rev)) {
       // Migration (a record from before the relay, met by one already there) or a fallback the relay moved on from: the relay's
       // record wins and is never overwritten, and the local one is kept, locally and in the relay's archives.
@@ -1104,7 +1110,7 @@ async function relayTx<T>(
             ? `relay moved on (the lifecycle moved to ${shared.key}) while this checkout was in fallback; its record is kept in the archive of ${at}`
             : `relay moved on (rev ${local.relayRev} to ${rev}) while this checkout was in fallback; its record is kept in the archive of ${at}`
       loaded = withLines({ ...restore(remoteRec, local), root, branch, relayRev: rev, relayKey: shared.key }, await $.clock.now(), [line, ...lines])
-      await writeMirror($, loaded, rev, shared.key)
+      await writeMirror($, loaded, rev, shared)
       await setPending($, root, branch, true)
     } else if (isPending) {
       // The relay is where this checkout left it: the fallback's writes go up now.
@@ -1114,7 +1120,7 @@ async function relayTx<T>(
       loaded = local
     } else {
       loaded = { ...restore(remoteRec, local), root, branch, relayRev: rev, relayKey: shared.key }
-      await writeMirror($, loaded, rev, shared.key)
+      await writeMirror($, loaded, rev, shared)
     }
     // A record on the branch's object that has its PR is owed its move, even by a change that saves nothing: a mover stopped short.
     if (shared.key.startsWith('@') && loaded?.pr !== undefined && loaded.phase !== 'archived') owed ??= loaded
@@ -1174,7 +1180,7 @@ async function relayTx<T>(
     }
     if (answer.status === 200) {
       // The mirror rule: every commit the relay took is kept locally whole, security text and all, at its new revision.
-      await writeMirror($, full, Number(answer.json.rev), at.key)
+      await writeMirror($, full, Number(answer.json.rev), at)
       await setPending($, root, branch, false)
       await keepArchive()
       await payOwed($, root, branch, at.relay)
@@ -1196,9 +1202,9 @@ async function relayTx<T>(
             reason === 'migration'
               ? `relay migration: the relay already held this lifecycle (rev ${theirs.rev}); the local record from before it is kept in the archive of ${kept}`
               : `relay moved on (rev ${local.relayRev ?? 0} to ${theirs.rev}) before this checkout's changes reached it; its record is kept in the archive of ${kept}`
-          await writeMirror($, withLines({ ...restore(remoteRec, local), root, branch }, now, [line, ...lines]), theirs.rev, at.key)
+          await writeMirror($, withLines({ ...restore(remoteRec, local), root, branch }, now, [line, ...lines]), theirs.rev, at)
           await setPending($, root, branch, true)
-        } else await writeMirror($, { ...restore(remoteRec, local), root, branch }, theirs.rev, at.key)
+        } else await writeMirror($, { ...restore(remoteRec, local), root, branch }, theirs.rev, at)
       }
       return { retry: { error: new StaleRecord(theirs.rev, theirs.record, 'another writer committed first'), given: theirs, shared: at } }
     }
@@ -1226,7 +1232,7 @@ async function relayTx<T>(
       const local = await loadRecord($, root, branch)
       const to = await follow($, root, branch, at, tomb, local)
       if ('down' in to) return (await settle(at, to)) ?? { value }
-      await writeMirror($, { ...restore(to.remote.record as LifecycleRecord, local), root, branch }, to.remote.rev, to.shared.key)
+      await writeMirror($, { ...restore(to.remote.record as LifecycleRecord, local), root, branch }, to.remote.rev, to.shared)
       await setPending($, root, branch, false)
       const error = new StaleRecord(to.remote.rev, to.remote.record, `the lifecycle moved to PR #${tomb.movedTo}`)
       return { retry: { error, given: to.remote, shared: to.shared } }
@@ -1308,7 +1314,7 @@ async function relayTx<T>(
     return { value }
   }
   const isOurs = placed.record === full
-  await writeMirror($, isOurs ? full : { ...restore(placed.record as LifecycleRecord, full), root, branch }, placed.rev, to.key)
+  await writeMirror($, isOurs ? full : { ...restore(placed.record as LifecycleRecord, full), root, branch }, placed.rev, to)
   return { value }
 }
 
