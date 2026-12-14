@@ -485,6 +485,30 @@ for (const timing of ['before cleanup', 'in flight', 'before replay']) {
   })
 }
 
+for (const laterFirst of [false, true]) {
+  test(`R119: overlapping beats keep the later expiry on the same lease (later reply first: ${laterFirst})`, async (_$, on) => {
+    const { w, fake } = relayed(on)
+    const $ = engineOf(w, fake, w.store, 'session-1')
+    await saveRecord($, seed())
+    const first = await claimLease($, '/repo', 'feat/x', false)
+    if (!('mine' in first)) throw new Error('no first lease')
+    const real = fake.fetch
+    fake.fetch = async (url, init) => {
+      fake.fetch = real
+      const early = laterFirst ? await real(url, init) : undefined
+      if (laterFirst) await w.clock.advance(3000)
+      await beatLease($, '/repo', 'feat/x')
+      if (!laterFirst) await w.clock.advance(3000)
+      return early ?? real(url, init)
+    }
+    await beatLease($, '/repo', 'feat/x')
+    expect(fake.objects.get(OBJECT)?.lease?.until).toBe(first.mine.until + 3000)
+    await w.clock.advance(118_000)
+    await releaseLease($, '/repo', 'feat/x', first.mine)
+    expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+  })
+}
+
 for (const retry of [false, true]) {
   test(`R119: cleanup of the same token uses its renewed expiry (retry: ${retry})`, async (_$, on) => {
     const { w, fake } = relayed(on)

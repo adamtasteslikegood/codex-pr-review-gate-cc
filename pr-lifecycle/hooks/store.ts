@@ -1335,6 +1335,9 @@ export type LeaseAnswer =
 
 const validToken = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 const validLeaseId = (value: unknown): value is string => typeof value === 'string' && value !== ''
+const sameLease = (a: LeaseIdentity, b: LeaseIdentity): boolean =>
+  a.url === b.url && a.path === b.path && a.holder === b.holder &&
+  validToken(a.token) && a.token === b.token && validLeaseId(a.leaseId) && a.leaseId === b.leaseId
 
 /** The lease the relay showed (its verifier never leaves it), or undefined for none. */
 export const leaseOf = (value: unknown): LeaseHeld | undefined => {
@@ -1379,7 +1382,9 @@ async function keepLease(
   const key = keptKey(holder, root, branch)
   const mine = { ...lease, path: at.path, url: at.relay.url }
   const kept = leases.get(key)
-  if (kept === previous) leases.set(key, { ...mine, until })
+  if (kept && sameLease(kept, mine)) {
+    if (until > kept.until) leases.set(key, { ...kept, until })
+  } else if (kept === previous) leases.set(key, { ...mine, until })
   return mine
 }
 
@@ -1494,8 +1499,7 @@ export async function releaseLease($: Engine, root: string, branch: string, expe
   const now = await $.clock.now()
   const key = keptKey(expected.holder, root, branch)
   const kept = leases.get(key)
-  if (!kept || kept.url !== expected.url || kept.path !== expected.path || kept.token !== expected.token || kept.holder !== expected.holder) return
-  if (kept.leaseId !== expected.leaseId || kept.until <= now) return
+  if (!kept || !sameLease(kept, expected) || kept.until <= now) return
   leases.delete(key)
   const at = await leaseAt($, root, branch)
   if (!at || 'local' in at || at.relay.url !== expected.url) return
