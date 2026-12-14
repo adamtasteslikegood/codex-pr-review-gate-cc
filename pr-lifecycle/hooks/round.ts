@@ -526,7 +526,7 @@ async function pauseResume($: Engine, run: RecordKey, problem: string): Promise<
   const message = `${problem}; check /pr-gate status #${target.pr}.`
   $.ui.status(`pr-gate: ${message}`)
   if (!run.id) return
-  const stopped = await patch($, run.id, one => ({ ...one, status: 'stopped', phase: 'done', message, pending: [] }))
+  const stopped = await patch($, run.id, one => ({ ...one, status: 'stopped', phase: 'done', message, pending: [], activity: '' }))
   if (!stopped || !matchesResume(target, await loadRecord($, target.root, target.branch))) return
   if (!(await isOwnedElsewhere($, target.root, target.branch))) {
     await updateRecord($, target.root, target.branch, one => matchesResume(target, one) ? { ...one, postStatus: 'stopped', message } : one)
@@ -652,9 +652,28 @@ export const resumeQueued = (target: ResumeTarget): boolean => queued.some(one =
 export type RecordKey = Pick<Run, 'root' | 'branch' | 'resumeTarget'> & Partial<Pick<Run, 'id' | 'headSha'>> & {
   closed?: 'MERGED' | 'CLOSED'
   archivedGeneration?: number
+  paneRecord?: LifecycleRecord
 }
 
 const sameRecord = (a: RecordKey, b: RecordKey): boolean => a.root === b.root && a.branch === b.branch
+
+export type PaneTarget = { record: LifecycleRecord; slug: string; key: string; accepted?: boolean }
+
+const paneIdentity = (rec: LifecycleRecord) => [rec.root, rec.branch, rec.base, rec.lifecycleId, rec.generation, rec.slug, rec.pr, rec.head, rec.phase]
+
+const samePaneRecord = (expected: LifecycleRecord, current: LifecycleRecord | undefined): boolean =>
+  current !== undefined && JSON.stringify(paneIdentity(current)) === JSON.stringify(paneIdentity(expected))
+
+export const paneKey = (rec: LifecycleRecord, run: Run | null, slug: string): string => JSON.stringify([
+  slug, ...paneIdentity(rec), rec.preStatus, rec.postStatus, rec.waivers.length,
+  run?.id, run?.lifecycleId, run?.root, run?.branch, run?.base, run?.headSha, run?.lifecycle, run?.round, run?.phase, run?.status, run?.effort,
+])
+
+export async function paneRun($: Engine, pane: PaneTarget, rec: LifecycleRecord | undefined): Promise<Run | null | undefined> {
+  if (!rec || await isOwnedElsewhere($, rec.root, rec.branch)) return undefined
+  const live = await getRun($)
+  return paneKey(rec, live, pane.slug) === pane.key ? live : undefined
+}
 
 /** Submits a prompt unless another session took its record meanwhile; this one then stands down instead (#13). */
 async function deliver($: Engine, key: RecordKey, text: string): Promise<void> {
@@ -662,6 +681,7 @@ async function deliver($: Engine, key: RecordKey, text: string): Promise<void> {
   if (resumeTarget && (await getRun($))?.status === 'running') return
   try {
     if (!(await boundary($, { root, branch, resumeTarget, closed, archivedGeneration }))) return
+    if (key.paneRecord && !samePaneRecord(key.paneRecord, await loadRecord($, root, branch))) return
     await $.prompt.submit({ text }).catch(() => undefined)
   } finally {
     if (resumeTarget?.isShared) await releaseLease($, root, branch)
@@ -1159,14 +1179,20 @@ async function requeueMidTurn($: Engine, run: Run, now: number): Promise<boolean
  * Ends the run in flight. It opens no pull request (the controller decides that); it writes
  * where the branch's next Codex effort starts onto the record. Returns the ended run, or null.
  */
-export async function finish($: Engine, id: string, status: RunStatus, message: string, hasTimedOut = false, willPrompt = false): Promise<Run | null> {
+export async function finish(
+  $: Engine, id: string, status: RunStatus, message: string, hasTimedOut = false, willPrompt = false, pane?: PaneTarget,
+): Promise<Run | null> {
   const now = await $.clock.now()
+  const paneRecord = pane?.record
   const isOpenable = status === 'passed' || status === 'exhausted' || status === 'waived'
   // A stop mid-round is an attempt: its effort and its findings are kept.
   const before = status === 'stopped' ? await getRun($) : null
-  if (before !== null && before.id === id && before.status === 'running') await noteAttempt($, before, message)
+  if (before !== null && before.id === id && before.status === 'running') {
+    if (!(await noteAttempt($, before, message, pane)) && pane) return null
+  }
   let isEnded = false
   const run = await patch($, id, one => {
+    if (pane && paneKey(pane.record, one, pane.slug) !== pane.key) return one
     isEnded = true
     return {
       ...one,
@@ -1182,22 +1208,23 @@ export async function finish($: Engine, id: string, status: RunStatus, message: 
         step.id === 'pr' && one.lifecycle !== 'post'
           ? { ...step, state: isOpenable ? 'pending' : 'skipped', detail: undefined }
           : step.state === 'running'
-            ? { ...step, state: status === 'error' || status === 'stopped' ? 'failed' : 'done' }
+            ? { ...step, state: status === 'error' ? 'failed' : status === 'stopped' ? 'skipped' : 'done' }
             : step,
       ),
     }
   })
+  if (!isEnded || run === null) return null
   stopTicker()
   isLive = false
-  if (!isEnded || run === null) return null
   const ended: Run = run
   const isDone = status === 'passed' || status === 'waived'
-  await logEvent($, ended.root, ended.branch, isDone ? 'end' : 'stop', `${ended.lifecycle}-PR round ${ended.round} ${status}: ${message}`)
+  await logEvent($, ended.root, ended.branch, isDone ? 'end' : 'stop', `${ended.lifecycle}-PR round ${ended.round} ${status}: ${message}`, paneRecord?.lifecycleId)
   // A review that completed below the branch's default sets where the next run starts; a run that never completed one keeps the last.
   const hasReviewed = status === 'passed' || status === 'exhausted' || status === 'blocked'
   // What carries is the start lowered by timeouts, never a re-review's own capped effort.
   const carries = ended.carriedEffort ?? ended.effort
   await updateRecord($, ended.root, ended.branch, rec => {
+    if (paneRecord && !samePaneRecord(paneRecord, rec)) return rec
     const passedEffort = hasReviewed ? carries : rec.passedEffort
     const start = ended.startEffort ?? 'high'
     const isBelow = passedEffort !== undefined && passedEffort !== start && lowerOf(passedEffort, start) === passedEffort
@@ -1651,8 +1678,8 @@ async function beginReview($: Engine, id: string): Promise<void> {
       ...run,
       phase: 'review',
       phaseStartedAt: now,
-      pending: [],
-      activity: 'starting the Codex reviewer…',
+      pending: roles.map(role => ({ role, step: stepOf(run, role), isStarting: true })),
+      activity: '',
       steps: roles.reduce(
         (steps, role) =>
           withStep(steps, {
@@ -1670,16 +1697,18 @@ async function beginReview($: Engine, id: string): Promise<void> {
   $.ui.status(`pr-gate r${opened.round}: codex reviewing (${opened.effort})`)
   // Parallel sub-agents: on a high blast-radius change the review and the challenge run side by side.
   // The review gets the whole ledger; reviewPrompt lists the answered findings it should check.
-  const started = await Promise.all(roles.map(role => spawn($, opened, role, reviewPrompt(opened, role, opened.findings))))
-  if (started.some(one => !one.isStarted)) {
-    await finish($, id, 'error', 'A Codex reviewer sub-agent could not be started.')
-    return
-  }
-  await patch($, id, run => ({
-    ...run,
-    pending: roles.map((role, at) => ({ role, step: stepOf(run, role), agentId: started[at]?.agentId })),
-    activity: 'waiting on the Codex reviewer…',
+  await Promise.all(roles.map(async role => {
+    const started = await spawn($, opened, role, reviewPrompt(opened, role, opened.findings))
+    if (!started.isStarted) return
+    await patch($, id, run => run.round !== opened.round || run.phase !== 'review' || run.effort !== opened.effort ? run : {
+      ...run,
+      pending: run.pending.map(one => one.role === role && one.isStarting ? { role, step: one.step, agentId: started.agentId } : one),
+    })
   }))
+  const live = await getRun($)
+  if (live?.id === id && live.status === 'running' && live.round === opened.round && live.effort === opened.effort && live.pending.some(one => one.isStarting)) {
+    await finish($, id, 'error', 'A Codex reviewer sub-agent could not be started.')
+  }
 }
 
 async function beginFix($: Engine, id: string, notes: string | undefined, kind: Run['fixKind'] = 'blocking'): Promise<void> {
@@ -3182,7 +3211,7 @@ async function checkRebuttals($: Engine, run: Run, rebuttals: readonly Finding[]
     phase: 'verify',
     phaseStartedAt: now,
     pending: [],
-    activity: 'starting the rebuttal check…',
+    activity: 'starting Codex verification…',
     steps: withStep(one.steps, { id: `r${one.round}-verify`, label: checkLabel(one.round, rebuttals), state: 'running' }),
   }))
   if (opened === null) return
@@ -3192,7 +3221,7 @@ async function checkRebuttals($: Engine, run: Run, rebuttals: readonly Finding[]
     await holdPost($, opened, 'the Codex check of a rebuttal could not be started')
     return
   }
-  await patch($, run.id, one => ({ ...one, pending: [{ role: 'verify', step: stepOf(one, 'verify'), agentId }], activity: 'waiting on the rebuttal check…' }))
+  await patch($, run.id, one => ({ ...one, pending: [{ role: 'verify', step: stepOf(one, 'verify'), agentId }], activity: '' }))
 }
 
 /** The check step's label: rebuttals (links among them), fixes (R58, R72), deferrals (R92 M2), or a mix. */
@@ -3364,6 +3393,7 @@ async function retryLower($: Engine, run: Run, why: string): Promise<void> {
       carriedEffort: lowerOf(one.carriedEffort ?? one.effort, lower),
       phaseStartedAt: now,
       pending: [],
+      activity: '',
       steps: withStep(one.steps, {
         id: `r${one.round}-timeout-${one.effort}`,
         label: `Round ${one.round} · codex timed out at ${one.effort}`,
@@ -3426,6 +3456,7 @@ export async function startRound($: Engine, rec: LifecycleRecord, next: Extract<
   const codexModel = codexModelFor(rec.tier, c)
   const run: Run = {
     id: isOn ? existing.id : `${now}`,
+    lifecycleId: rec.lifecycleId,
     cwd: rec.root,
     root: rec.root,
     branch: rec.branch,
@@ -3559,6 +3590,7 @@ export function answerRun(rec: LifecycleRecord, ids: readonly string[], now: num
   const findings = rec.findings.filter(one => ids.includes(one.id))
   const run: Run = {
     id: `${now}`,
+    lifecycleId: rec.lifecycleId,
     cwd: rec.root,
     root: rec.root,
     branch: rec.branch,
@@ -3726,11 +3758,14 @@ const codexOf = (run: Run): Pick<RoundRecord, 'effort' | 'codexModel' | 'ranMode
 }
 
 /** An attempt that did not complete: its effort is recorded, no round is used. */
-async function noteAttempt($: Engine, run: Run, why: string): Promise<void> {
+async function noteAttempt($: Engine, run: Run, why: string, pane?: PaneTarget): Promise<boolean> {
   const now = await $.clock.now()
   // The attempt's findings and answers stay in the ledger, so a rerun of the round numbers its own after them.
-  await updateRecord($, run.root, run.branch, rec =>
-    withRound(
+  let accepted = false
+  await updateRecord($, run.root, run.branch, async rec => {
+    if (pane && !(await paneRun($, pane, rec))) return rec
+    accepted = true
+    return withRound(
       { ...rec, findings: mergeFindings(rec.findings, run.findings) },
       roundOf({
         n: run.round,
@@ -3746,9 +3781,9 @@ async function noteAttempt($: Engine, run: Run, why: string): Promise<void> {
         startedAt: run.roundStartedAt,
         endedAt: now,
       }),
-    ),
-    { isPure: true },
-  )
+    )
+  }, { isPure: !pane })
+  return accepted
 }
 
 // ------------------------------------------------------ the controller
@@ -5384,7 +5419,7 @@ export async function onAnswer($: Engine, agentId: string | undefined, answer: s
   // trailer; the main agent by the turn that began with its step's prompt (R51).
   const named = readTrailer(answer)?.step
   const isMine = (one: Pending): boolean =>
-    one.isMain === true ? isTurnOf(one, agentId, turnId) : one.agentId !== undefined ? one.agentId === agentId : named === one.step
+    !one.isStarting && (one.isMain === true ? isTurnOf(one, agentId, turnId) : one.agentId !== undefined ? one.agentId === agentId : named === one.step)
   if (!run.pending.some(isMine)) return
   if (run.resumeTarget && !matchesResume(run.resumeTarget, await loadRecord($, run.root, run.branch))) {
     return pauseResume($, run, 'the selected lifecycle changed')
@@ -5401,7 +5436,8 @@ export async function onAnswer($: Engine, agentId: string | undefined, answer: s
   }
   const after = await patch($, run.id, one => ({
     ...one,
-    pending: one.pending.map(each => (isMine(each) ? { ...each, answer } : each)),
+    activity: '',
+    pending: one.pending.map(each => (isMine(each) ? { ...each, answer, activity: undefined } : each)),
   }))
   if (after === null || after.pending.some(one => one.answer === undefined)) return
   if (after.phase === 'review') await afterReview($, after)

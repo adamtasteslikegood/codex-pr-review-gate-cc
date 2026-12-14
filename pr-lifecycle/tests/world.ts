@@ -10,6 +10,7 @@ export const TRAILER = 'PR_GATE_RESULT'
 export type World = {
   /** Each sub-agent spawned: its prompt, its description, and the Claude model it was given (absent: the session's own). */
   spawned: { prompt: string; description?: string; model?: string }[]
+  onSpawn?: (description?: string) => Promise<void>
   prompts: string[]
   opened: string[]
   git: {
@@ -498,6 +499,7 @@ export function world(on: On): World {
         if (how === 'garbage') return out('<html>proxy error</html>')
         return out(JSON.stringify({ contexts: ['legacy'], checks: [] }))
       }
+      if (args.startsWith('pr list ')) return out(JSON.stringify(w.gh.hasPr && w.gh.state === 'OPEN' ? [{ number: w.gh.pr }] : []))
       if (args.startsWith('pr view')) {
         await w.gh.onPrView?.()
         if (w.gh.isHeadReadBroken === true && /--json headRefOid(,baseRefName)?$/.test(args)) throw new Error('spawn failed')
@@ -764,10 +766,12 @@ export function world(on: On): World {
       keys: async () => [...w.store.keys()],
     },
   } as never
-  on('agent.spawn', (_$, e) => {
+  on('agent.spawn', async (_$, e) => {
     w.git.paths?.push(`${e.cwd}: spawn`)
     w.spawned.push({ prompt: e.prompt, description: e.description, ...(e.model === undefined ? {} : { model: e.model }) })
-    return { model: 'test', agentId: `agent-${w.spawned.length}` }
+    const agentId = `agent-${w.spawned.length}`
+    if (w.onSpawn) await w.onSpawn(e.description)
+    return { model: 'test', agentId }
   })
   on('prompt.submit', (_$, e) => {
     w.prompts.push(e.text)

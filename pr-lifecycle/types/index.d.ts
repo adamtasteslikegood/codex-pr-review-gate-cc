@@ -141,6 +141,8 @@ export type Pending = {
   turnId?: string
   /** A fixer sub-agent only: when its last tool call was seen, which restarts its step's quiet clock (R99). */
   seenAt?: number
+  activity?: string
+  isStarting?: true
   answer?: string
 }
 
@@ -326,6 +328,7 @@ export type LifecycleRecord = {
 export type ResumeTarget = { root: string; branch: string; base: string; slug: string; pr: number; head: string; lifecycleId: string; isShared: boolean }
 
 export type Run = {
+  lifecycleId?: string
   resumeTarget?: ResumeTarget
   id: string
   cwd: string
@@ -440,6 +443,6 @@ export type Standing = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'pr-lifecycle': { run: Run | null; tick: number }
+    'pr-lifecycle': { run: Run | null; tick: number; waiverForm: string }
   }
 }
