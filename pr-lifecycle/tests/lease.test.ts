@@ -476,6 +476,36 @@ test('waive post checks a stale mirror against the shared record before taking t
   expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe('session-1')
 })
 
+for (const reached of [false, true]) {
+  test(`waive post pauses when the shared commit is unconfirmed (reached relay: ${reached})`, { timeoutMs: 15_000 }, async ($, on) => {
+    const { w, fake, seen } = relayed(on)
+    await $.tool.call(createPr)
+    await done($, turn(review('r1-review', 'PASS')))
+    await $.tool.call(createPr)
+    await w.clock.advance(1000)
+    const prompts = w.prompts.length
+    const from = seen.length
+    const send = fake.fetch
+    fake.fetch = async (url, init) => {
+      const body = JSON.parse(bodyText(init) ?? '{}') as { op?: string }
+      if (body.op !== 'commit') return send(url, init)
+      if (reached) await send(url, init)
+      throw new Error('no response')
+    }
+    const post = await say($, 'waive post reviewed by hand')
+    expect(post.text).toContain('pending relay confirmation')
+    expect(post.text).not.toContain('may merge')
+    expect(w.run?.status).toBe('stopped')
+    expect(w.run?.message).toContain('pending relay confirmation')
+    expect(w.stored(`${KEY}:relay-pending`)).toBe(true)
+    expect((w.stored(KEY) as LifecycleRecord).waivers).toHaveLength(1)
+    expect((fake.objects.get(PR_OBJECT)?.record as LifecycleRecord).waivers).toHaveLength(reached ? 1 : 0)
+    await w.clock.advance(30_000)
+    expect(w.prompts).toHaveLength(prompts)
+    expect(seen.slice(from).some(one => one.op === 'release')).toBe(false)
+  })
+}
+
 test('waive post refuses a stale shared commit without retrying or ending the review', { timeoutMs: 15_000 }, async ($, on) => {
   const { w, fake, seen } = relayed(on)
   await $.tool.call(createPr)
