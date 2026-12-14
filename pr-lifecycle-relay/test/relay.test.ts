@@ -109,7 +109,7 @@ test('archives are trimmed oldest first to 1 MiB, so the stored value stays unde
 
 // ----------------------------------------------------------------- lease
 
-type Held = { token: number; holder: string; principal: string }
+type Held = { token: number; holder: string; principal: string; leaseId: string }
 const wait = (ms: number) => new Promise(done => setTimeout(done, ms))
 /** A checkout's own capability: made on its side, never returned by the relay. */
 const secretOf = (): string => crypto.randomUUID() + crypto.randomUUID()
@@ -173,10 +173,10 @@ test('a lapsed lease cannot be revived or released by its old holder', async () 
   const path = '/v1/owner/repo/16'
   const adam = await sign(person(ADAM))
   const secret = secretOf()
-  await call(adam, { op: 'claim', holder: 'session-a', secret }, path)
+  const lease = (await call(adam, { op: 'claim', holder: 'session-a', secret }, path)).json.lease as Held
   await wait(LEASE_MS + 100)
   assert.equal((await call(adam, { op: 'beat', secret }, path)).status, 409)
-  assert.equal((await call(adam, { op: 'releaseIf', holder: 'session-a', token: 1, secret }, path)).status, 409)
+  assert.equal((await call(adam, { op: 'releaseIf', holder: 'session-a', token: 1, leaseId: lease.leaseId, secret }, path)).status, 409)
   assert.equal((await call(await sign(service(CODEX)), { op: 'claim', holder: 'session-b', secret: secretOf() }, path)).status, 200)
 })
 
@@ -189,7 +189,7 @@ test('what a read shows of a lease grants nothing: another principal or checkout
   const seen = (await call(codex, { op: 'read' }, path)).json.lease as Record<string, unknown>
   assert.equal(seen.token, mine.token)
   for (const who of [codex, adam]) {
-    const copied = { token: seen.token, holder: seen.holder, secret: secretOf() }
+    const copied = { token: seen.token, holder: seen.holder, leaseId: seen.leaseId, secret: secretOf() }
     assert.equal((await call(who, { op: 'commit', rev: 0, record: { x: 1 }, ...copied }, path)).status, 423)
     assert.equal((await call(who, { op: 'beat', ...copied }, path)).status, 409)
     assert.equal((await call(who, { op: 'releaseIf', ...copied }, path)).status, 409)
@@ -197,11 +197,11 @@ test('what a read shows of a lease grants nothing: another principal or checkout
   }
   // Another principal holding the very secret is still not the holder.
   assert.equal((await call(codex, { op: 'claim', holder: 'checkout-a', secret }, path)).status, 423)
-  assert.equal((await call(codex, { op: 'releaseIf', holder: 'checkout-a', token: mine.token, secret }, path)).status, 409)
+  assert.equal((await call(codex, { op: 'releaseIf', holder: 'checkout-a', token: mine.token, leaseId: mine.leaseId, secret }, path)).status, 409)
   const renewed = await call(adam, { op: 'claim', holder: 'checkout-a', secret }, path)
   assert.equal(renewed.status, 200)
   assert.equal((renewed.json.lease as Held).token, mine.token)
-  assert.equal((await call(adam, { op: 'releaseIf', holder: 'checkout-a', token: mine.token, secret }, path)).status, 200)
+  assert.equal((await call(adam, { op: 'releaseIf', holder: 'checkout-a', token: mine.token, leaseId: mine.leaseId, secret }, path)).status, 200)
 })
 
 // ---------------------------------------------------------------- filing

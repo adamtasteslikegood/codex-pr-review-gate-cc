@@ -22,6 +22,7 @@ export type Step = {
   as: As
   path: string
   body: Record<string, unknown>
+  leaseFrom?: number
   status: number
   match?: Record<string, unknown>
   /** The relay answers in plain text (a route refusal), not JSON. */
@@ -35,6 +36,12 @@ export type Step = {
 }
 
 export type Case = { name: string; grants?: { as: Exclude<As, 'NOBODY'>; repo: string; preset: 'read' | 'operate' }[]; steps: Step[] }
+
+export function withLeaseId(step: Step, replies: unknown[]): Step {
+  if (step.leaseFrom === undefined) return step
+  const reply = replies[step.leaseFrom] as { lease?: { leaseId?: string } } | undefined
+  return { ...step, body: { ...step.body, leaseId: reply?.lease?.leaseId } }
+}
 
 const { ADAM, CODEX } = PRINCIPALS
 /** Each checkout's capability: long enough for the relay (32 characters at least). */
@@ -62,20 +69,23 @@ export const CONTRACT: Case[] = [
   {
     name: 'a release is fenced even when the same session takes again before delivery or replay',
     steps: [
-      { as: 'ADAM', path: pr(512), body: { op: 'claim', holder: 'a', secret: SECRET_A }, status: 200, match: { lease: { token: 1 } } },
+      { as: 'ADAM', path: pr(512), body: { op: 'claim', holder: 'a', secret: SECRET_A }, status: 200, match: { acquired: true, lease: { token: 1 } } },
       { as: 'ADAM', path: pr(512), body: { op: 'take', holder: 'a', secret: SECRET_A }, status: 200, match: { lease: { token: 2 } } },
       { as: 'ADAM', path: pr(512), body: { op: 'release', secret: SECRET_A }, status: 400 },
-      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'a', secret: SECRET_A }, status: 400 },
-      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: '2', secret: SECRET_A }, status: 400 },
-      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: 1, secret: SECRET_A }, status: 409, match: { lease: { token: 2 } } },
-      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: 1, secret: SECRET_A }, status: 409 },
-      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'b', token: 2, secret: SECRET_A }, status: 409 },
-      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_B }, status: 409 },
-      { as: 'CODEX', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_A }, status: 409 },
-      { as: 'READER', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_A }, status: 403 },
+      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_A }, status: 400 },
+      { as: 'ADAM', path: pr(512), leaseFrom: 1, body: { op: 'releaseIf', holder: 'a', secret: SECRET_A }, status: 400 },
+      { as: 'ADAM', path: pr(512), leaseFrom: 1, body: { op: 'releaseIf', holder: 'a', token: '2', secret: SECRET_A }, status: 400 },
+      { as: 'ADAM', path: pr(512), leaseFrom: 0, body: { op: 'releaseIf', holder: 'a', token: 1, secret: SECRET_A }, status: 409, match: { lease: { token: 2 } } },
+      { as: 'ADAM', path: pr(512), leaseFrom: 0, body: { op: 'releaseIf', holder: 'a', token: 1, secret: SECRET_A }, status: 409 },
+      { as: 'ADAM', path: pr(512), leaseFrom: 0, body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_A }, status: 409 },
+      { as: 'ADAM', path: pr(512), leaseFrom: 1, body: { op: 'releaseIf', holder: 'a', token: 1, secret: SECRET_A }, status: 409 },
+      { as: 'ADAM', path: pr(512), leaseFrom: 1, body: { op: 'releaseIf', holder: 'b', token: 2, secret: SECRET_A }, status: 409 },
+      { as: 'ADAM', path: pr(512), leaseFrom: 1, body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_B }, status: 409 },
+      { as: 'CODEX', path: pr(512), leaseFrom: 1, body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_A }, status: 409 },
+      { as: 'READER', path: pr(512), leaseFrom: 1, body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_A }, status: 403 },
       { as: 'READER', path: pr(512), body: { op: 'read' }, status: 200, match: { lease: { holder: 'a', token: 2 }, lastWrite: { op: 'take from a' } } },
-      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_A }, status: 200 },
-      { as: 'ADAM', path: pr(512), body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_A }, status: 409, match: { lease: null } },
+      { as: 'ADAM', path: pr(512), leaseFrom: 1, body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_A }, status: 200 },
+      { as: 'ADAM', path: pr(512), leaseFrom: 1, body: { op: 'releaseIf', holder: 'a', token: 2, secret: SECRET_A }, status: 409, match: { lease: null } },
     ],
   },
   {
@@ -94,8 +104,9 @@ export const CONTRACT: Case[] = [
       { as: 'NOBODY', path: pr(501), body: { op: 'read' }, status: 401, isText: true },
       { as: 'ADAM', path: pr(501), body: { op: 'beat', secret: SECRET_A }, status: 200, match: { lease: { holder: 'session-a', token: 1 } } },
       { as: 'ADAM', path: pr(501), body: { op: 'beat', secret: SECRET_B }, status: 409 },
-      { as: 'ADAM', path: pr(501), body: { op: 'releaseIf', holder: 'session-a', token: 1, secret: SECRET_A }, status: 200, match: {} },
-      { as: 'ADAM', path: pr(501), body: { op: 'releaseIf', holder: 'session-a', token: 1, secret: SECRET_A }, status: 409, match: { lease: null } },
+      { as: 'ADAM', path: pr(501), body: { op: 'claim', holder: 'session-a', secret: SECRET_A }, status: 200, match: { acquired: false } },
+      { as: 'ADAM', path: pr(501), leaseFrom: 0, body: { op: 'releaseIf', holder: 'session-a', token: 1, secret: SECRET_A }, status: 200, match: {} },
+      { as: 'ADAM', path: pr(501), leaseFrom: 0, body: { op: 'releaseIf', holder: 'session-a', token: 1, secret: SECRET_A }, status: 409, match: { lease: null } },
       { as: 'READER', path: pr(501), body: { op: 'read' }, status: 200, match: { rev: 1, lease: null, lastWrite: { op: 'release', rev: 1 } } },
       { as: 'ADAM', path: pr(501), body: { op: 'nope' }, status: 400 },
     ],

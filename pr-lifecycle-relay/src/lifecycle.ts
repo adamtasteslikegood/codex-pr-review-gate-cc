@@ -14,7 +14,7 @@ import { bodyOf, type DurableObjectState, type Env } from './types.ts'
  * A write under a live lease must come from the same principal proving the same secret, so neither reading the lease nor seeing any
  * response grants anything, and a checkout that lost a response retries with the secret it already has.
  */
-export type Lease = { holder: string; principal: string; token: number; until: number; verifier: string }
+export type Lease = { holder: string; principal: string; token: number; leaseId?: string; until: number; verifier: string }
 
 /**
  * A filing claim belongs to the principal and checkout (its secret) that made it: only they complete it, and a completed one never changes.
@@ -267,10 +267,11 @@ export class LifecycleObject {
         if (isLive(s.lease) && (s.lease.holder !== holder || !isMine(s.lease))) return reply(423, { error: 'the lease is held', lease: shown(s.lease) })
         const isRenewal = isLive(s.lease)
         const token = isRenewal ? s.lease!.token : s.fence + 1
-        const lease: Lease = { holder, principal: who.id, token, until: now + leaseMs, verifier: proof }
+        const leaseId = isRenewal ? s.lease!.leaseId : crypto.randomUUID()
+        const lease: Lease = { holder, principal: who.id, token, leaseId, until: now + leaseMs, verifier: proof }
         const next = { ...s, lease, fence: Math.max(s.fence, token) }
         await save(next, isRenewal ? 'claim (renewed)' : s.lease === null ? 'claim' : `claim (took over from ${s.lease.holder})`)
-        return reply(200, { lease: shown(lease) })
+        return reply(200, { lease: shown(lease), acquired: !isRenewal })
       }
       case 'take': {
         // Decision P(b): the same principal moves between its own sessions at once, with a new token that fences the old one out.
@@ -280,7 +281,7 @@ export class LifecycleObject {
         if (proof === undefined) return reply(400, { error: `take needs a secret of at least ${MIN_SECRET} characters` })
         if (isLive(s.lease) && s.lease.principal !== who.id) return reply(423, { error: 'the lease is held by another principal', lease: shown(s.lease) })
         const token = s.fence + 1
-        const lease: Lease = { holder, principal: who.id, token, until: now + leaseMs, verifier: proof }
+        const lease: Lease = { holder, principal: who.id, token, leaseId: crypto.randomUUID(), until: now + leaseMs, verifier: proof }
         await save({ ...s, lease, fence: token }, isLive(s.lease) ? `take from ${s.lease.holder}` : 'take')
         return reply(200, { lease: shown(lease) })
       }
@@ -313,10 +314,11 @@ export class LifecycleObject {
         return reply(200, { lease: shown(lease) })
       }
       case 'releaseIf': {
-        if (typeof body.holder !== 'string' || typeof body.token !== 'number' || !Number.isSafeInteger(body.token) || body.token < 1) {
-          return reply(400, { error: 'releaseIf needs a holder and a positive token' })
+        if (typeof body.holder !== 'string' || typeof body.leaseId !== 'string' || !body.leaseId ||
+          typeof body.token !== 'number' || !Number.isSafeInteger(body.token) || body.token < 1) {
+          return reply(400, { error: 'releaseIf needs a holder, leaseId and positive token' })
         }
-        if (!isLive(s.lease) || !isMine(s.lease) || s.lease.holder !== body.holder || s.lease.token !== body.token) {
+        if (!isLive(s.lease) || !isMine(s.lease) || s.lease.holder !== body.holder || s.lease.token !== body.token || s.lease.leaseId !== body.leaseId) {
           return reply(409, { error: 'the lease is lost', lease: shown(s.lease) })
         }
         await save({ ...s, lease: null }, 'release')

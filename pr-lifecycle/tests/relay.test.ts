@@ -5,7 +5,7 @@ import type { HttpInit, HttpResponse } from 'claude-code'
 import { readRoster } from '../hooks/github'
 import { filingSecret, keyPath, leaseSecret, RELAY_TIMEOUT_MS, relayCall, relayOf } from '../hooks/relay'
 import type { Relay, RelayAnswer } from '../hooks/relay'
-import { CONTRACT, isMatch, PRINCIPALS, TIMES } from './contract'
+import { CONTRACT, isMatch, PRINCIPALS, TIMES, withLeaseId } from './contract'
 import { fakeRelay, HEADERS_OF } from './relay-fake'
 import { world } from './world'
 import type { World } from './world'
@@ -66,7 +66,9 @@ test('the fake relay passes the contract', async (_$, on) => {
   const failures: string[] = []
   for (const one of CONTRACT) {
     for (const given of one.grants ?? []) fake.grant(PRINCIPALS[given.as], given.repo, given.preset)
-    for (const [n, step] of one.steps.entries()) {
+    const replies: unknown[] = []
+    for (const [n, request] of one.steps.entries()) {
+      const step = withLeaseId(request, replies)
       if (step.waitMs !== undefined) await w.clock.advance(step.waitMs)
       // The client never sends a body that isn't JSON: such a step goes to the fake as it is.
       const init = { method: 'POST', headers: { ...HEADERS_OF[step.as], 'content-type': 'application/json' }, body: step.raw ?? '' }
@@ -78,6 +80,7 @@ test('the fake relay passes the contract', async (_$, on) => {
       } catch {
         json = undefined
       }
+      replies.push(json)
       const isText = json === undefined
       const where = `${one.name}, step ${n} (${step.as} ${String(step.body.op ?? step.raw)} ${step.path})`
       if (raw?.status !== step.status || isText !== (step.isText === true) || (!isText && !isMatch(json, step.match ?? {}))) {
@@ -178,8 +181,8 @@ test('a service token is sent as CF-Access-Client-Id and -Secret, a person token
       json: { lease: { principal: PRINCIPALS.CODEX } },
     })
     if (!('json' in claim)) throw new Error('missing lease')
-    const { token } = claim.json.lease as { token: number }
-    expect(await relayCall($, relay as Relay, keyPath('owner/repo', '#7'), { op: 'releaseIf', holder: 'h', token, secret: 's'.repeat(40) })).toMatchObject({ status: 200 })
+    const { token, leaseId } = claim.json.lease as { token: number; leaseId: string }
+    expect(await relayCall($, relay as Relay, keyPath('owner/repo', '#7'), { op: 'releaseIf', holder: 'h', token, leaseId, secret: 's'.repeat(40) })).toMatchObject({ status: 200 })
   }
   const $ = engineOf(w, fetch, { PR_GATE_RELAY_TOKEN: 'adam-token', PR_GATE_RELAY_URL: URL_ })
   const relay = (await relayOf($, '/repo', 'dev')) as Relay
@@ -351,7 +354,8 @@ test('the fake: a beat after the lease lapsed is 409, even from its holder', asy
   expect(await relayCall($, relayAs('ADAM'), path, { op: 'beat', secret })).toMatchObject({ status: 200 })
   await w.clock.advance(1_100)
   expect(await relayCall($, relayAs('ADAM'), path, { op: 'beat', secret })).toMatchObject({ status: 409, json: { error: 'the lease is lost' } })
-  expect(await relayCall($, relayAs('ADAM'), path, { op: 'releaseIf', holder: 'h', token: 1, secret })).toMatchObject({ status: 409 })
+  const leaseId = fake.objects.get('owner/repo#7')?.lease?.leaseId
+  expect(await relayCall($, relayAs('ADAM'), path, { op: 'releaseIf', holder: 'h', token: 1, leaseId, secret })).toMatchObject({ status: 409 })
   // Lapsed, it is anyone's to claim: another principal, with a token that fences the old holder out.
   expect(await relayCall($, relayAs('CODEX'), path, { op: 'claim', holder: 'c', secret: 'c'.repeat(40) })).toMatchObject({ status: 200, json: { lease: { token: 2 } } })
 })
