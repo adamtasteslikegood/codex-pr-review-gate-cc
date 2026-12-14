@@ -11,7 +11,8 @@ import { slugOf } from './core'
 import { newLifecycleId } from './lifecycle'
 import { keyPath, leaseSecret, NO_CREDENTIAL, NOT_PINNED, relayAt, relayCall, RELAY_TIMEOUT_MS, sharedStoreOf } from './relay'
 import type { Relay, RelayAnswer, SharedStore } from './relay'
-import type { Finding, LifecycleRecord, LogEntry } from '../types'
+import type { Finding, LeaseHeld, LeaseIdentity, LifecycleRecord, LogEntry } from '../types'
+export type { LeaseHeld, LeaseIdentity } from '../types'
 
 type Engine = EngineInterface
 
@@ -705,7 +706,7 @@ async function payOwed($: Engine, root: string, branch: string, relay: Relay): P
   let paid = 0
   for (const one of kept) {
     const staleRelease = one.body.op === 'releaseIf' &&
-      (one.url !== relay.url || !validToken(one.body.token) || one.until === undefined || one.until <= await $.clock.now())
+      (one.url !== relay.url || !validToken(one.body.token) || !validLeaseId(one.body.leaseId) || one.until === undefined || one.until <= await $.clock.now())
     if (one.body.op === 'release' || staleRelease) {
       paid += 1
       continue
@@ -908,6 +909,7 @@ async function publishMove(
 ): Promise<Given | { down: string }> {
   const secret = await leaseSecret($)
   const holder = await $.session.id()
+  const previous = leases.get(keptKey(holder, root, branch))
   const claimed = await relayCall($, to.relay, to.path, { op: 'claim', holder, secret })
   if ('refused' in claimed) return standDown($, root, branch, claimed.refused)
   if ('down' in claimed) return claimed
@@ -923,8 +925,8 @@ async function publishMove(
     // (Task 8): never released and claimed again, which another checkout could take in between. Any other claim here is released.
     const lease = leaseOf(claimed.json.lease)
     if (isKept && lease !== undefined && (placed.record as LifecycleRecord | null)?.lifecycleId === rec.lifecycleId) {
-      await keepLease($, holder, root, branch, to, lease)
-    } else if (lease !== undefined) {
+      await keepLease($, holder, root, branch, to, lease, previous)
+    } else if (lease !== undefined && claimed.json.acquired === true) {
       await releaseAt($, root, branch, to, lease, secret)
     }
   } else if (claimed.status === 423) {
@@ -1232,8 +1234,6 @@ async function relayTx<T>(
   // that object with the record in its tombstone, and `publishMove` takes steps 2 and 3. A step that doesn't land stops the move where
   // it is: the next load finds the record with its PR on the branch's object, or the tombstone, and finishes it.
   const holder = await $.session.id()
-  // The lease this session already drives with, if any (final review M1): a claim that renews it keeps its token, and is never released.
-  const kept = leases.get(keptKey(holder, root, branch))
   const claimed = await relayCall($, at.relay, at.path, { op: 'claim', holder, secret })
   if ('refused' in claimed || 'down' in claimed) return (await settle(at, claimed)) ?? { value }
   if (claimed.status === 410) return moved(at, claimed.json)
@@ -1243,10 +1243,9 @@ async function relayTx<T>(
   }
   if (claimed.status !== 200) throw new Error(`the shared lifecycle store answered a claim with HTTP ${claimed.status}`)
   const lease = leaseOf(claimed.json.lease)
-  const isRenewal = kept !== undefined && kept.url === at.relay.url && kept.path === at.path && lease?.token === kept.token
   const answer = await relayCall($, at.relay, at.path, bodyAt(rev, { secret }))
   // Only a claim this call newly took is released: a plain 409 keeps the run, and the driver's own lease with it.
-  if (lease && !isRenewal && !('refused' in answer) && !('down' in answer) && answer.status !== 200 && answer.status !== 410) {
+  if (lease && claimed.json.acquired === true && !('refused' in answer) && !('down' in answer) && answer.status !== 200 && answer.status !== 410) {
     await releaseAt($, root, branch, at, lease, secret)
   }
   const settled = await settle(at, answer)
@@ -1320,10 +1319,6 @@ export const isHeldByOther = (owner: Owner | undefined, me: string, now: number)
 
 // ----------------------------------------------------------------- lease
 
-/** A relay lease as a session sees it (spec §4): which session holds the object, by which principal, until when. */
-export type LeaseHeld = { holder: string; principal?: string; token: number; until: number }
-export type LeaseIdentity = Readonly<LeaseHeld & { url: string; path: string }>
-
 /**
  * What a lease call answered: this session holds it (`mine`), another holds it (`held`), nobody does (`free`), it is lost (a 409 or
  * 410: another session took it, or the object moved), `refused` (stand down, never fall back), `down` (the local owner instead), or
@@ -1339,12 +1334,16 @@ export type LeaseAnswer =
   | { local: true }
 
 const validToken = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+const validLeaseId = (value: unknown): value is string => typeof value === 'string' && value !== ''
 
 /** The lease the relay showed (its verifier never leaves it), or undefined for none. */
 export const leaseOf = (value: unknown): LeaseHeld | undefined => {
   const one = value as Partial<LeaseHeld> | null | undefined
   if (one === null || typeof one !== 'object' || typeof one.holder !== 'string' || typeof one.until !== 'number') return undefined
-  return { holder: one.holder, ...(typeof one.principal === 'string' ? { principal: one.principal } : {}), token: validToken(one.token) ? one.token : 0, until: one.until }
+  return {
+    holder: one.holder, ...(typeof one.principal === 'string' ? { principal: one.principal } : {}),
+    token: validToken(one.token) ? one.token : 0, ...(validLeaseId(one.leaseId) ? { leaseId: one.leaseId } : {}), until: one.until,
+  }
 }
 
 const ownerAt = (lease: LeaseHeld): Owner => ({ sessionId: lease.holder, beatAt: lease.until - OWNER_STALE_MS })
@@ -1373,12 +1372,14 @@ export const forgetLeases = (): void => leases.clear()
  * Keeps a lease this session was given. It holds no longer than OWNER_STALE_MS from this clock's now, so a relay clock ahead of this
  * one never makes the cache outlive the lease. Not a function expression: the engine follows $ only into declarations.
  */
-async function keepLease($: Engine, holder: string, root: string, branch: string, at: Shared, lease: LeaseHeld): Promise<LeaseIdentity> {
+async function keepLease(
+  $: Engine, holder: string, root: string, branch: string, at: Shared, lease: LeaseHeld, previous: LeaseIdentity | undefined,
+): Promise<LeaseIdentity> {
   const until = Math.min(lease.until, (await $.clock.now()) + OWNER_STALE_MS)
   const key = keptKey(holder, root, branch)
   const mine = { ...lease, path: at.path, url: at.relay.url }
   const kept = leases.get(key)
-  if (!kept || kept.url !== mine.url || kept.path !== mine.path || kept.token <= mine.token) leases.set(key, { ...mine, until })
+  if (kept === previous) leases.set(key, { ...mine, until })
   return mine
 }
 
@@ -1405,6 +1406,7 @@ async function claimAt($: Engine, root: string, branch: string, at: Shared, isTa
   // Saved before the first call that sends it (spec §6): a secret that can't be saved is never sent.
   const secret = await leaseSecret($)
   if (secret === undefined) return { down: 'the lease secret could not be saved' }
+  const previous = leases.get(keptKey(holder, root, branch))
   let answer = await relayCall($, at.relay, at.path, { op: isTake ? 'take' : 'claim', holder, secret })
   if (isTake && 'status' in answer && answer.status !== 200 && answer.status !== 410 && answer.status !== 423) {
     answer = await relayCall($, at.relay, at.path, { op: 'claim', holder, secret })
@@ -1412,9 +1414,9 @@ async function claimAt($: Engine, root: string, branch: string, at: Shared, isTa
   if ('refused' in answer || 'down' in answer) return answer
   const lease = leaseOf(answer.json.lease)
   if (answer.status === 200 && lease !== undefined) {
-    return { mine: await keepLease($, holder, root, branch, at, lease) }
+    return { mine: await keepLease($, holder, root, branch, at, lease, previous) }
   }
-  leases.delete(keptKey(holder, root, branch))
+  if (leases.get(keptKey(holder, root, branch)) === previous) leases.delete(keptKey(holder, root, branch))
   if (answer.status === 423) return lease === undefined ? { lost: 'the lease is held' } : { held: lease }
   if (answer.status === 410 && mayFollow && typeof answer.json.movedTo === 'number') {
     const mirror = await loadRecord($, root, branch)
@@ -1447,14 +1449,14 @@ export async function beatLease(
   const answer = await relayCall($, at.relay, at.path, { op: 'beat', secret })
   if ('down' in answer) return answer
   if ('refused' in answer) {
-    leases.delete(keptKey(holder, root, branch))
+    if (leases.get(keptKey(holder, root, branch)) === kept) leases.delete(keptKey(holder, root, branch))
     return answer
   }
   const lease = leaseOf(answer.json.lease)
   if (answer.status === 200 && lease !== undefined) {
-    return { mine: await keepLease($, holder, root, branch, at, lease) }
+    return { mine: await keepLease($, holder, root, branch, at, lease, kept) }
   }
-  leases.delete(keptKey(holder, root, branch))
+  if (leases.get(keptKey(holder, root, branch)) === kept) leases.delete(keptKey(holder, root, branch))
   const now = await $.clock.now()
   const other = lease !== undefined && lease.until > now && lease.holder !== holder ? { held: lease } : {}
   return { lost: answer.status === 410 ? 'the record moved' : `the lease is lost (HTTP ${answer.status})`, ...other }
@@ -1475,25 +1477,25 @@ export async function readLease($: Engine, root: string, branch: string): Promis
   const lease = leaseOf(answer.json.lease)
   if (lease === undefined || lease.until <= now) return { free: true }
   if (lease.holder !== holder) return { held: lease }
-  return { mine: await keepLease($, holder, root, branch, at, lease) }
+  return { mine: await keepLease($, holder, root, branch, at, lease, kept) }
 }
 
 async function releaseAt(
   $: Engine, root: string, branch: string, at: Pick<Shared, 'relay' | 'path'>, lease: LeaseHeld, secret: string | undefined,
 ): Promise<void> {
-  if (!secret || !validToken(lease.token)) return
-  const body = { op: 'releaseIf', holder: lease.holder, token: lease.token, secret }
+  if (!secret || !validToken(lease.token) || !validLeaseId(lease.leaseId)) return
+  const body = { op: 'releaseIf', holder: lease.holder, token: lease.token, leaseId: lease.leaseId, secret }
   const answer = await relayCall($, at.relay, at.path, body)
   if ('down' in answer) await owe($, root, branch, { url: at.relay.url, path: at.path, until: lease.until, body })
 }
 
 export async function releaseLease($: Engine, root: string, branch: string, expected: LeaseIdentity | undefined): Promise<void> {
-  if (!expected || !validToken(expected.token) || expected.holder !== await $.session.id()) return
+  if (!expected || !validToken(expected.token) || !validLeaseId(expected.leaseId) || expected.holder !== await $.session.id()) return
   const now = await $.clock.now()
   const key = keptKey(expected.holder, root, branch)
   const kept = leases.get(key)
   if (!kept || kept.url !== expected.url || kept.path !== expected.path || kept.token !== expected.token || kept.holder !== expected.holder) return
-  if (kept.until <= now) return
+  if (kept.leaseId !== expected.leaseId || kept.until <= now) return
   leases.delete(key)
   const at = await leaseAt($, root, branch)
   if (!at || 'local' in at || at.relay.url !== expected.url) return

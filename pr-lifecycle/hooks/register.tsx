@@ -248,7 +248,8 @@ const startGate = async ($: Engine, want: Start): Promise<string> => {
   if (target && (root !== target.root || branch !== target.branch)) return changed
   if (branch === '' || branch === 'HEAD') return 'Not started: HEAD is detached, so there is no branch to open a PR from.'
   // A start or a resume takes the record for this session (#13); a headless one never takes it from another.
-  if (!target && !(await claimRecord($, root, branch))) return `Not started: ${heldNoteOf() ?? 'another session runs this lifecycle'}.`
+  let driver = target ? undefined : await claimDriver($, root, branch)
+  if (!target && !driver) return `Not started: ${heldNoteOf() ?? 'another session runs this lifecycle'}.`
   const known = await loadRecord($, root, branch)
   if (target && !matchesResume(target, known)) return changed
   // A PR merged or closed since: nothing more to review on it, and its record is archived (R62).
@@ -297,7 +298,6 @@ const startGate = async ($: Engine, want: Start): Promise<string> => {
   const startEffort: Effort = defaultEffort({ tier: scope.tier, lane }, settings)
   const now = await $.clock.now()
   const allowance = allowanceFor(scope.tier, lane, settings.allowances)
-  let driver
   if (target && selection) {
     if (head !== target.head) return changed
     const again = await selectResume($, root, sessionCwd, config.bases, `#${target.pr}`)
@@ -425,7 +425,8 @@ const startGate = async ($: Engine, want: Start): Promise<string> => {
     return changed
   }
   try {
-    await advance($, root, branch, target ?? (want.isHeldCall !== true))
+    if (target) await advance($, root, branch, { ...target, lease: driver?.lease })
+    else await advance($, root, branch, want.isHeldCall !== true, 0, undefined, driver?.lease)
   } catch (error) {
     if (!target || !(isKeptBy(error) || await isStoodDownBy($, target, error))) throw error
     await releaseLease($, root, branch, driver?.lease)
@@ -1229,11 +1230,11 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
   const run = await getRun($)
   if (verb === 'stop') {
     if (run === null || run.status !== 'running') return `/${COMMAND} is not running.`
-    if (isPerson(origin)) await claimRecord($, run.root, run.branch)
+    const driver = isPerson(origin) ? (await claimDriver($, run.root, run.branch)) ?? {} : undefined
     dropQueued(run)
-    await finish($, run.id, 'stopped', 'Stopped by the person.', false, isPerson(origin))
+    const ended = await finish($, run.id, 'stopped', 'Stopped by the person.', false, isPerson(origin), driver)
     if (isPerson(origin)) {
-      await tellAgent($, run, 'stopped the gate', 'stop waiting on it. Opening and merging stay held; /pr-gate resume continues it.')
+      await tellAgent($, ended ?? run, 'stopped the gate', 'stop waiting on it. Opening and merging stay held; /pr-gate resume continues it.')
     }
     return `/${COMMAND} stopped. The record stays: /${COMMAND} resume continues it. Opening and merging stay held.`
   }
@@ -1258,9 +1259,7 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
   const now = await $.clock.now()
   // The person's waive, allow or reset takes the record for this session (#13), once it is accepted: what it starts is this
   // session's to run. A refused one leaves the record with its owner.
-  const take = async (): Promise<void> => {
-    await claimRecord($, root, branch)
-  }
+  const take = async () => (await claimDriver($, root, branch)) ?? {}
   const isRunning = run !== null && run.status === 'running'
   const isOurs = isRunning && run.root === root && run.branch === branch
   const none = `/${COMMAND}: there is no lifecycle for ${branch} yet: /${COMMAND} starts one.`
@@ -1271,8 +1270,8 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
     return `/${COMMAND}: ${await startGate($, { base: rest[0] })}`
   }
   if (verb === 'reset') {
-    await take()
-    if (isOurs) await finish($, run.id, 'stopped', 'Reset by the person.')
+    const driver = await take()
+    if (isOurs) await finish($, run.id, 'stopped', 'Reset by the person.', false, false, driver)
     // The whole record is kept under an archive key; the branch's own key keeps only what a fresh start must not repeat (R47).
     const did = await archiveLifecycle($, root, branch, now)
     dropQueued({ root, branch })
@@ -1433,8 +1432,8 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
       return { ...base, preStatus: 'waived' as const, preHead: head, waivers: [...base.waivers, waiver] }
     }, { isPure: true })
     if (refusal !== undefined || waived === undefined) return refusal ?? `/${COMMAND}: no pre waiver was recorded.`
-    await take()
-    if (isOurs && run.lifecycle === 'pre') await finish($, run.id, 'waived', `Waived: ${reason}`)
+    const driver = await take()
+    if (isOurs && run.lifecycle === 'pre') await finish($, run.id, 'waived', `Waived: ${reason}`, false, false, driver)
     await sayOpenPr($, waived, 'waived', now)
     await tellAgent($, waived, `waived the pre-PR review of ${branch} at ${head.slice(0, 7)}: ${reason}`,
       `open the pull request for ${branch} → ${waived.base}; the guard lets it through, and post-PR review runs once it opens.`)
@@ -1453,7 +1452,7 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
       'No post waiver was recorded.'
     )
   }
-  await take()
+  const driver = await take()
   const pr = await openPrOf($, root, branch)
   const at = pr?.headRefOid ?? head
   // A record started here only carries the waiver: its base is the PR's, else the default branch (R1-5), else the first gated base.
@@ -1480,7 +1479,7 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
     return { ...base, waivers: [...base.waivers, { scope: 'post' as const, head: at, reason, by: origin, at: now }] }
   }, { isPure: true })
   // The review the waiver settles stops collecting, as a pre waiver ends a pre run (R62).
-  if (isOurs && run.lifecycle === 'post') await finish($, run.id, 'waived', `Waived: ${reason}`)
+  if (isOurs && run.lifecycle === 'post') await finish($, run.id, 'waived', `Waived: ${reason}`, false, false, driver)
   const after = await loadRecord($, root, branch)
   const standing = after !== undefined && pr !== undefined ? await gatherStanding($, after, pr) : undefined
   const method = (await configFor($, root, pr?.baseRefName ?? after?.base ?? '')).config.mergeMethod

@@ -156,7 +156,12 @@ async function codexMoves(fake: FakeRelay, pr: number): Promise<void> {
     [to, { op: 'releaseIf', holder: 'codex-1', token: 1, secret: CODEX_SECRET }],
     [PATH, { op: 'moveDone', lifecycleId: record.lifecycleId }],
   ]
-  for (const [path, body] of steps) expect((await codex(fake, path, body)).status).toBe(200)
+  let leaseId: string | undefined
+  for (const [path, body] of steps) {
+    const reply = await codex(fake, path, body.op === 'releaseIf' ? { ...body, leaseId } : body)
+    expect(reply.status).toBe(200)
+    if (body.op === 'claim') leaseId = (reply.json.lease as { leaseId: string }).leaseId
+  }
 }
 
 test('a pre-PR record lives on the branch key and moves to the PR key on onOpened', { timeoutMs: 15_000 }, async ($, on) => {
@@ -740,6 +745,33 @@ test('the claim the move takes is kept as the mover\'s lease; a lost release of 
   expect(w.store.get(`${KEY}:relay-owed`)).toBeUndefined()
   expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
 })
+
+for (const disposition of ['new', 'renewed', 'unknown']) {
+  test(`R119: a failed move releases only a confirmed new claim (${disposition})`, async (_t, on) => {
+    const { w, fake, $ } = setup(on)
+    await saveRecord($, seed())
+    if (disposition === 'renewed') await claimLease($, '/repo', 'feat/x', false)
+    let fired = false
+    const move = engineOf(w, async (url, init) => {
+      const op = JSON.parse(bodyText(init) ?? '{}').op
+      if (op === 'claim' && disposition === 'renewed') await claimLease($, '/repo', 'feat/x', true)
+      if (op === 'commit' && !fired) {
+        fired = true
+        fake.objects.get(OBJECT)!.rev += 1
+      }
+      const reply = await fake.fetch(url, init)
+      if (op !== 'claim' || disposition !== 'unknown') return reply
+      const json = JSON.parse(reply.text)
+      delete json.acquired
+      return { ...reply, text: JSON.stringify(json) }
+    }, w.store, w.sessionId)
+    await thrown(updateRecord(move, '/repo', 'feat/x', opened(PR)))
+    expect(fired).toBe(true)
+    expect(opsOf(fake, 'releaseIf')).toHaveLength(disposition === 'new' ? 1 : 0)
+    if (disposition === 'new') expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+    else expect(fake.objects.get(OBJECT)?.lease?.token).toBe(disposition === 'renewed' ? 2 : 1)
+  })
+}
 
 test('a plain 409 at the move\'s commit never releases the lease this session already drives with: its next beat renews it (final review M1)', async (_t, on) => {
   const { w, fake, $, onSend } = setup(on)

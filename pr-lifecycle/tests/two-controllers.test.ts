@@ -331,6 +331,43 @@ for (const reason of ['waived', 'stale']) {
   })
 }
 
+test('R119: a resumed round retains its original claim when the same session takes again before completion', async ($, on) => {
+  const { fake, a, w } = await stoppedPR($, on)
+  w.git.roster = JSON.stringify({ ...JSON.parse(SHARED), checks: [], waitCapMinutes: 1 })
+  await say($, 'resume #7')
+  await w.clock.advance(90_000)
+  expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe(1)
+  await claimLease(a.$, ROOT_A, PR_BRANCH, true)
+  await done($, turn(review('r1-review', 'PASS'), 'agent-1'))
+  await w.clock.advance(2000)
+  expect(w.run?.status).toBe('passed')
+  expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe(2)
+  expect(await keptLease(a.$, ROOT_A, PR_BRANCH)).toMatchObject({ token: 2 })
+})
+
+test('R119: the person’s Stop notice releases the lease it took so another session can claim immediately', async ($, on) => {
+  const { fake, b, w } = await stoppedPR($, on)
+  await say($, 'resume #7')
+  await say($, 'stop')
+  expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe(2)
+  await w.clock.advance(2000)
+  expect(w.prompts.at(-1)).toContain('stopped the gate')
+  expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
+  expect(await claimLease(b.$, ROOT_B, PR_BRANCH, false)).toMatchObject({ mine: { token: 3 } })
+})
+
+for (const command of ['waive post maintenance', 'reset']) {
+  test(`R119: ${command} cleans up its own fresh claim on the resumed run`, async ($, on) => {
+    const { fake, w, seen } = await stoppedPR($, on)
+    await say($, 'resume #7')
+    await say($, command)
+    await w.clock.advance(2000)
+    expect(w.run?.status).not.toBe('running')
+    expect(opsOf(seen)).toContain('take#=200')
+    expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
+  })
+}
+
 test('R119: queued resume cleanup cannot release a same-session replacement during its final heartbeat', async ($, on) => {
   const { fake, a, w, after } = await stoppedPR($, on)
   w.git.roster = JSON.stringify({ ...JSON.parse(SHARED), checks: [], waitCapMinutes: 1 })
