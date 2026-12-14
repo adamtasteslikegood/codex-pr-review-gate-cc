@@ -96,6 +96,25 @@ test('a fresh session in A dispatches the resumed second review in A only', asyn
   expect(w.stored(recordKey(b.root, b.branch))).toEqual(b)
 })
 
+for (const change of ['checkout', 'lifecycle']) {
+  test(`a targeted reviewer PASS cannot act on a changed ${change}`, async ($, on) => {
+    const { a, b, w, enter, resume, put } = resumeWorld($, on)
+    await enter(a)
+    await resume()
+    await w.clock.advance(90_000)
+    expect(w.run?.phase).toBe('review')
+    const replacement = { ...a, lifecycleId: 'new', pr: 53 }
+    if (change === 'checkout') Object.assign(w.git, { toplevel: b.root, branch: b.branch, head: b.head })
+    else put(replacement)
+    await done($, turn(review('r2-review', 'PASS'), 'agent-1'))
+    await w.clock.advance(2000)
+    expect(w.prompts).toEqual([])
+    expect(w.run?.status).not.toBe('running')
+    if (change === 'lifecycle') expect(w.stored(recordKey(a.root, a.branch))).toEqual(replacement)
+    expect(w.stored(recordKey(b.root, b.branch))).toEqual(b)
+  })
+}
+
 async function resumeToTriage($: Parameters<TestBody>[0], on: Parameters<typeof world>[0]) {
   const fixture = resumeWorld($, on)
   const { a, w, enter, resume } = fixture
@@ -307,18 +326,22 @@ test('resume checks the session root, actual head repo, PR, base, branch, origin
   expect(await resume()).toContain('session in /a')
   await enter(a)
   const before = JSON.stringify([...w.store])
-  const bad = async (git: Partial<World['git']>, gh: Partial<World['gh']>) => {
-    const clean = { git: { ...w.git }, gh: { ...w.gh } }
-    Object.assign(w.git, git)
-    Object.assign(w.gh, gh)
-    expect(await resume()).toContain('Not resumed')
-    Object.assign(w.git, clean.git)
-    Object.assign(w.gh, clean.gh)
+  const bad = async (git: Partial<World['git']>, gh: Partial<World['gh']>, reason: string) => {
+    const clean = { git: w.git, gh: w.gh }
+    w.git = { ...w.git, ...git }
+    w.gh = { ...w.gh, ...gh }
+    expect(await resume()).toContain(reason)
+    Object.assign(w, clean)
   }
-  for (const git of [{ dirty: '?? work' }, { branch: 'HEAD' }, { head: 'other' }, { branch: b.branch },
-    { origin: 'git@gitlab.com:example/app' }, { pushOrigin: 'git@github.com:other/app' }]) await bad(git, {})
-  for (const gh of [{ repo: 'other/app' }, { forkOwner: 'other' }, { prHead: 'new' }, { base: 'dev' }, { headRef: b.branch },
-    { state: 'MERGED' }, { pr: 42 }, { hasPr: false }, { isBroken: true }]) await bad({}, gh)
+  await bad({ dirty: '?? work' }, {}, 'dirty')
+  for (const git of [{ branch: 'HEAD' }, { head: 'other' }, { branch: b.branch }]) await bad(git, {}, 'branch or commit does not match')
+  await bad({ origin: 'git@gitlab.com:example/app' }, {}, 'verified GitHub origin')
+  await bad({ pushOrigin: 'git@github.com:other/app' }, {}, 'push destination')
+  await bad({}, { forkOwner: 'other' }, 'head repository')
+  for (const gh of [{ repo: 'other/app' }, { state: 'MERGED' }, { pr: 42 }]) await bad({}, gh, 'did not confirm this PR as OPEN')
+  for (const gh of [{ prHead: 'new' }, { base: 'dev' }, { headRef: b.branch }]) await bad({}, gh, 'PR base, branch or head changed')
+  await bad({}, { hasPr: false }, 'could not confirm the PR')
+  await bad({}, { isBroken: true }, 'could not be verified')
   expect(JSON.stringify([...w.store])).toBe(before)
   expect([w.git.fetches, w.spawned, w.prompts]).toEqual([[], [], []])
 })
