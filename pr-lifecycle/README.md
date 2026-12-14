@@ -669,7 +669,8 @@ head. Enter a reason and submit it to confirm, or choose **Cancel**. Blank
 input does nothing. The result or refusal appears in a notification.
 The buttons use the same commands, security holds, audit and agent message
 as typing the command. The pane also checks findings still in the current
-turn before accepting a waiver. A post waiver can tell the agent to merge
+turn. If a completed answer is waiting for classification, retry after the
+gate finishes processing it. A post waiver can tell the agent to merge
 when nothing else holds the PR; it does not waive required checks.
 
 Actions are bound to the displayed lifecycle and run. The pane checks the
@@ -677,8 +678,11 @@ checkout, repository, head, PR and owner again before acting. If it cannot
 confirm them (for example a changed head, a fork, a dirty post-PR checkout
 or an unconfirmed shared lease), check `/pr-gate status` in the owning
 checkout. The pane does not take over an idle shared review. If the
-controls are unavailable, use `/pr-gate stop` or
-`/pr-gate waive pre|post <reason>` there after verifying the target.
+controls are unavailable, use `/pr-gate stop` or `/pr-gate waive pre|post
+<reason>` there after verifying the target. If a waiver is **pending relay
+confirmation**, the local mirror has it but the shared write is unconfirmed.
+The pane pauses the run without sending an open or merge instruction.
+Reconnect, check `/pr-gate status` and resume to reconcile the record.
 
 ## Commands
 

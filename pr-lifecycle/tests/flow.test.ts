@@ -2649,6 +2649,55 @@ test('pane post does not send its queued instruction to a replacement review', a
   await ui.unmount()
 })
 
+test('pane post drops its queued instruction before checking a replacement owner', async ($, on) => {
+  const w = world(on)
+  await toPost($, w)
+  await w.clock.advance(1000)
+  const ui = await mountPane($)
+  await ui.press({ key: 'waive-post' })
+  await ui.input({ key: 'reason', text: 'checked' })
+  const rec = await recordOf(w)
+  expect(rec.waivers).toHaveLength(1)
+  w.store.set(KEY, { ...rec, lifecycleId: 'L2', waivers: [], log: [] })
+  w.store.set(`${KEY}:owner`, { sessionId: 'session-2', beatAt: 2000 })
+  const before = JSON.stringify([[...w.store], w.run, w.prompts])
+  await w.clock.advance(1000)
+  expect(JSON.stringify([[...w.store], w.run, w.prompts])).toBe(before)
+  await ui.unmount()
+})
+
+for (const scope of ['pre', 'post']) {
+  test(`pane ${scope} waits for classification of a completed review before accepting a blanket waiver`, async ($, on) => {
+    const w = world(on)
+    w.git.numstat = '10\t2\tsrc/auth/login.ts'
+    if (scope === 'post') {
+      w.git.roster = '{"checks":[],"waitCapMinutes":1}'
+      w.gh.hasPr = true
+      await say($, 'start dev')
+      await w.clock.advance(90_000)
+    } else {
+      await $.tool.call(createPr)
+      await w.clock.advance(1000)
+    }
+    expect(w.run?.pending.map(one => one.role)).toEqual(['review', 'challenge'])
+    const ui = await mountPane($)
+    await ui.press({ key: `waive-${scope}` })
+    await done($, turn(review('r1-review', 'FAIL', [{ ...P1, title: 'SQL injection' }]), 'agent-1'))
+    expect(w.run?.pending[0]?.answer).toContain('SQL injection')
+    expect(w.run?.findings).toHaveLength(0)
+    const before = JSON.stringify([[...w.store], w.run, w.prompts])
+    await ui.input({ key: 'reason', text: 'checked' })
+    expect(w.toasts.at(-1)).toContain('classified')
+    expect(JSON.stringify([[...w.store], w.run, w.prompts])).toBe(before)
+    await done($, turn(review('r1-challenge', 'PASS'), 'agent-2'))
+    await ui.press({ key: `waive-${scope}` })
+    await ui.input({ key: 'reason', text: 'checked' })
+    expect(w.toasts.at(-1)).toContain('R1-1 is a security P1')
+    expect((await recordOf(w)).waivers).toEqual([])
+    await ui.unmount()
+  })
+}
+
 test('pane post refuses a security P1 still in main-agent triage', async ($, on) => {
   const w = world(on)
   await toTriage($, w)

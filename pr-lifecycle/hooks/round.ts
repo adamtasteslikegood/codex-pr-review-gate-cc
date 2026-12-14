@@ -601,6 +601,7 @@ export const isKeptBy = (error: unknown): boolean => error instanceof StaleRecor
  */
 async function standDown($: Engine, run: RecordKey, held?: LeaseHeld, why?: string): Promise<void> {
   const live = await getRun($)
+  if (run.paneRecord && !samePaneRecord(run.paneRecord, await loadRecord($, run.root, run.branch))) return
   if (live === null || (live.root === run.root && live.branch === run.branch)) {
     stopTicker()
     isLive = false
@@ -616,7 +617,7 @@ async function standDown($: Engine, run: RecordKey, held?: LeaseHeld, why?: stri
   const text = `session ${(await sessionIdOf($)).slice(0, 8)} stood down: ${retry ?? 'another session runs the record'}`
   const said = held !== undefined ? `${text} (${heldText(held)})` : why !== undefined ? `${text} (${why})` : text
   // A relay that refuses the line too stands nothing further down: the session already did.
-  await logEvent($, run.root, run.branch, 'session', said, run.resumeTarget?.lifecycleId).catch(() => undefined)
+  await logEvent($, run.root, run.branch, 'session', said, run.paneRecord?.lifecycleId ?? run.resumeTarget?.lifecycleId).catch(() => undefined)
 }
 
 export const isLiveNow = (): boolean => isLive
@@ -686,13 +687,40 @@ export async function paneRun($: Engine, pane: PaneTarget, rec: LifecycleRecord 
   return paneKey(rec, live, pane.slug) === pane.key ? live : undefined
 }
 
+export async function paneConfirmation($: Engine, pane: PaneTarget, written: LifecycleRecord, run: Run | null): Promise<string | undefined> {
+  const { root, branch, relayRev } = written
+  if (relayRev === undefined && pane.record.relayRev === undefined) return undefined
+  const saved = await loadRecord($, root, branch)
+  const waiver = written.waivers.at(-1)
+  if (!saved || !samePaneRecord(written, saved) || !waiver) return 'The review changed. Check /pr-gate status.'
+  if (saved.relayRev !== undefined && saved.relayRev > (relayRev ?? 0) && saved.waivers.some(one =>
+    one.scope === waiver.scope && one.at === waiver.at && one.head === waiver.head && one.base === waiver.base &&
+    one.by === waiver.by && one.reason === waiver.reason)) return undefined
+  const message = 'Waiver pending relay confirmation. Check /pr-gate status after reconnecting, then resume the review.'
+  if (run?.status === 'running') {
+    const stopped = await patch($, run.id, one => ({
+      ...one, status: 'stopped', phase: 'done', message, pending: [], activity: '',
+      steps: one.steps.map(step => step.state === 'running' ? { ...step, state: 'skipped' } : step),
+    }), pane)
+    if (stopped) {
+      dropQueued(run)
+      stopTicker()
+      isLive = false
+      $.ui.status(undefined)
+      await releaseLease($, root, branch)
+    }
+  }
+  return message
+}
+
 /** Submits a prompt unless another session took its record meanwhile; this one then stands down instead (#13). */
 async function deliver($: Engine, key: RecordKey, text: string): Promise<void> {
-  const { root, branch, resumeTarget, closed, archivedGeneration } = key
+  const { root, branch, resumeTarget, closed, archivedGeneration, paneRecord } = key
+  if (paneRecord && !samePaneRecord(paneRecord, await loadRecord($, root, branch))) return
   if (resumeTarget && (await getRun($))?.status === 'running') return
   try {
-    if (!(await boundary($, { root, branch, resumeTarget, closed, archivedGeneration }))) return
-    if (key.paneRecord && !samePaneRecord(key.paneRecord, await loadRecord($, root, branch))) return
+    if (!(await boundary($, { root, branch, resumeTarget, closed, archivedGeneration, paneRecord }))) return
+    if (paneRecord && !samePaneRecord(paneRecord, await loadRecord($, root, branch))) return
     await $.prompt.submit({ text }).catch(() => undefined)
   } finally {
     if (resumeTarget?.isShared) await releaseLease($, root, branch)

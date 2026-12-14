@@ -74,6 +74,7 @@ import {
   onAnswer,
   onTurnStart,
   PANE,
+  paneConfirmation,
   paneKey,
   paneRun,
   patch,
@@ -1195,6 +1196,8 @@ const isTargeted = (args: string): boolean => {
 let resuming = false
 
 const stalePane = 'Not applied: the review changed. Check /pr-gate status and try again.'
+const bufferedAnswer = (run: Run | null): string | undefined =>
+  run?.pending.some(one => one.answer !== undefined) ? 'Not applied: wait until the completed answer is classified, then retry.' : undefined
 
 async function paneProblem($: Engine, pane: PaneTarget): Promise<string | undefined> {
   const { record, slug } = pane
@@ -1461,7 +1464,7 @@ const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTa
     const waived = await upsertRecord($, root, branch, async one => {
       const live = pane ? await paneRun($, pane, one) : null
       if (live === undefined) return undefined
-      refusal = refusalOf(one) ?? (one && live ? refusalOf({ ...one, findings: live.findings }) : undefined)
+      refusal = bufferedAnswer(live) ?? refusalOf(one) ?? (one && live ? refusalOf({ ...one, findings: live.findings }) : undefined)
       if (refusal !== undefined) return undefined
       const base =
         one?.phase === 'archived' || one === undefined
@@ -1485,7 +1488,11 @@ const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTa
       return { ...base, preStatus: 'waived' as const, preHead: head, waivers: [...base.waivers, waiver] }
     }, { isPure: !pane })
     if (refusal !== undefined || waived === undefined) return refusal ?? (pane ? stalePane : `/${COMMAND}: no pre waiver was recorded.`)
-    if (pane) pane.accepted = true
+    if (pane) {
+      const pending = await paneConfirmation($, pane, waived, run)
+      if (pending) return pending
+      pane.accepted = true
+    }
     if (!pane || !isOurs) await take()
     if (isOurs && run.lifecycle === 'pre') {
       const ended = await finish($, run.id, 'waived', `Waived: ${reason}`, false, false, pane)
@@ -1527,7 +1534,7 @@ const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTa
     if (pane) {
       const live = await paneRun($, pane, one)
       if (live === undefined) return undefined
-      refusal = postRefusal(one) ?? (one && live ? postRefusal({ ...one, findings: live.findings }) : undefined)
+      refusal = bufferedAnswer(live) ?? postRefusal(one) ?? (one && live ? postRefusal({ ...one, findings: live.findings }) : undefined)
       if (refusal) return undefined
     }
     const base =
@@ -1552,6 +1559,8 @@ const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTa
   }, { isPure: !pane })
   if (pane) {
     if (!waived) return refusal ?? stalePane
+    const pending = await paneConfirmation($, pane, waived, run)
+    if (pending) return pending
     pane.accepted = true
     if (!isOurs) await take()
   }
