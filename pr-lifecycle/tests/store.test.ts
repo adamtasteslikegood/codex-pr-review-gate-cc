@@ -3,7 +3,7 @@ import { expect, test } from 'claude-code/testing'
 import { newRecord } from '../hooks/lifecycle'
 import { latestArchive, loadRecord, saveRecord, transact, updateRecord } from '../hooks/store'
 import type { LifecycleRecord } from '../types'
-import { world } from './world'
+import { inspect, world } from './world'
 
 test('log by PR reads its newest retained archive, never another PR on the same branch', async ($, on) => {
   const w = world(on)
@@ -11,15 +11,11 @@ test('log by PR reads its newest retained archive, never another PR on the same 
   for (const [time, pr] of [[1, 41], [2, 41], [3, 42]] as const) {
     w.store.set(`${key}:archived:${time}`, { ...seed(), phase: 'archived', pr, slug: 'me/repo', log: [{ at: time, kind: 'end', text: `archive ${time}` }] })
   }
-  const read = async (args: string) => String((await $.command.run({
-    command: 'pr-gate', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 120 },
-  }) as { text: string }).text)
-  const before = JSON.stringify([...w.store])
+  const read = inspect($, w)
   expect(await read('log #41')).toContain('archive 2')
   expect(await read('log #43')).not.toContain('archive 3')
   expect(await read('log')).toContain('archive 3')
   expect(await read('status')).not.toContain('#41')
-  expect([JSON.stringify([...w.store]), w.prompts, w.spawned]).toEqual([before, [], []])
 })
 
 /** A store whose every read and write yields first, as the host's does, so two read-modify-writes can interleave. */

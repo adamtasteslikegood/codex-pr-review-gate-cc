@@ -26,7 +26,7 @@ import type { Finding, LifecycleRecord } from '../types'
 import { PRINCIPALS } from './contract'
 import { bodyText, fakeRelay, HEADERS_OF } from './relay-fake'
 import type { FakeRelay } from './relay-fake'
-import { createPr, done, review, turn, world } from './world'
+import { createPr, done, inspect, review, turn, world } from './world'
 import type { World } from './world'
 
 // #29 Part B, Task 7 (R103, R106): a pre-PR record moves from its branch's object to its PR's; the run log, discovery and archives
@@ -460,7 +460,7 @@ async function movesUntil(s: Setup, isStep: (body: Record<string, unknown>) => b
   s.fake.down = false
 }
 
-for (const step of ['moveTo', 'commit', 'moveDone']) {
+for (const step of ['commit', 'moveTo', 'publish', 'moveDone']) {
   test(`inspection after ${step} follows the lifecycle without finishing a move or merging unrelated logs`, async ($, on) => {
     const s = setup(on)
     const { w, fake, $: engine } = s
@@ -468,14 +468,12 @@ for (const step of ['moveTo', 'commit', 'moveDone']) {
     await saveRecord(engine, seed())
     await logEvent(engine, '/repo', 'feat/x', 'session', 'before move')
     const entry = fake.index.get(SLUG)!.get('@feat/x')!
-    await movesUntil(s, body => body.op === step)
+    await movesUntil(s, body => step === 'publish' ? body.op === 'commit' && body.from !== undefined : body.op === step)
     fake.index.get(SLUG)!.set('@feat/x', entry)
     if (step === 'moveDone') fake.index.get(SLUG)!.delete('#7')
     w.store.clear()
     fake.calls.length = 0
-    const read = async (args: string) => String((await $.command.run({
-      command: 'pr-gate', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 120 },
-    }) as { text: string }).text)
+    const read = inspect($, w)
     const list = await read('status')
     expect(list.split(entry.lifecycleId)).toHaveLength(2)
     expect(list).toContain('#7')
@@ -484,10 +482,11 @@ for (const step of ['moveTo', 'commit', 'moveDone']) {
     if (step === 'moveDone') {
       const source = fake.objects.get(OBJECT)!
       fake.objects.set(OBJECT, { ...source, record: seed(), movedTo: undefined })
-      expect(await read('log #7')).not.toContain('before move')
+      const log = await read('log #7')
+      expect(log).not.toContain('before move')
+      expect(log).toContain('Branch history unavailable')
     }
     expect(fake.calls.every(one => ['read', 'list', 'archives', 'filing'].includes(String((one.body as { op: string }).op)))).toBe(true)
-    expect([w.store.size, w.prompts, w.spawned]).toEqual([0, [], []])
   })
 }
 

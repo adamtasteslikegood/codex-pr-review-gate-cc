@@ -664,8 +664,11 @@ transcript or above the prompt, depending on the host.
 | Command | Effect |
 | --- | --- |
 | `/pr-gate [base]`, `/pr-gate start [base]` | start the lifecycle for the current branch, or pick it up from its record; with no base and no record, against the repository's default branch |
-| `/pr-gate status` | one line of where it stands (phase, rounds used, baseline, what is open, owed and holding the merge), and open the pane |
-| `/pr-gate log` | how the lifecycle went: rounds completed, active and waiting time, how often the person stepped in and with what, the stops and their reasons, and the last events. After a merge or reset it reads the newest archive |
+| `/pr-gate status` | list visible live lifecycles, mark the checked-out record `current`, and open the pane as before |
+| `/pr-gate status #41` | inspect PR 41 in this repository: phase, rounds used, baseline, what is open, owed and holding the merge |
+| `/pr-gate log` | how the checked-out branch's lifecycle went: rounds completed, active and waiting time, the person's steps, stops and last events. After a merge or reset it reads the newest archive |
+| `/pr-gate log #41` | read PR 41's log, or its newest retained archive if it has no live record |
+| `/pr-gate status --branch feature/a`, `/pr-gate log --branch feature/a` | inspect a pre-PR record by exact branch name; once the PR opens, use its number |
 | `/pr-gate stop` | stop the round in flight; the record stays, and opening and merging stay held |
 | `/pr-gate resume` | continue a stopped, held or incomplete round from the record |
 | `/pr-gate waive pre <reason>` | let this commit's PR open without the pre-PR review, to the base the record has now, or with no record the repository's default branch (it covers that base only); post-PR review still runs. Refused while a security P1 holds |
@@ -673,6 +676,19 @@ transcript or above the prompt, depending on the host.
 | `/pr-gate waive [<branch>:]<findingId> <reason>` | release one finding that holds the merge (open, reported fixed, re-verify owed, rebutted, deferred or disputed) from the merge test; the usual case is a finding the gate cannot file, a security one (R92). `<branch>:` names a merged lifecycle of another branch whose security finding blocks its archive; an id that matches more than one lifecycle is refused, and the refusal names each with its qualified command |
 | `/pr-gate allow <n> <reason>` | add 1 to 5 review rounds |
 | `/pr-gate reset` | archive the record under its own key, history kept, and start fresh |
+
+For example, from `feature/b` you might see `#41 feature/a` and `current: #42 feature/b`.
+Use `/pr-gate log #41` to read the first, without changing branches, taking a lease or starting a review.
+The selectors apply only to `status` and `log`. A selector that matches several lifecycles lists the candidates
+instead of guessing. A missing match never substitutes the current branch.
+
+`local only` means the records this plugin store can see for the repository, not every checkout.
+Records without a repository name are limited to known worktree roots. With the optional shared store,
+the list can lag a move: try the PR number directly. `no record at this key` means the relay answered the
+exact lookup. `not visible here` means discovery was limited; an unavailable relay can leave only a stale
+mirror. A checkout path is a hint, not proof that it still has that head. Relay events belong to an object
+(R106), not to individual lifecycle IDs. The log joins a branch section to a PR only when the move names
+the same lifecycle and PR. Unavailable history is not reconstructed from another branch.
 
 Waivers, `allow` and `reset` are the person's alone: an agent's or a plugin's
 command run is refused. Each waiver records who, when, head, scope and reason,

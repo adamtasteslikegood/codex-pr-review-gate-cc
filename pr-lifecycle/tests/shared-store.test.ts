@@ -9,7 +9,7 @@ import type { Finding, LifecycleRecord, LogEntry } from '../types'
 import { PRINCIPALS } from './contract'
 import { bodyText, fakeRelay, HEADERS_OF } from './relay-fake'
 import type { FakeRelay } from './relay-fake'
-import { createPr, done, P1, review, runOf, turn, world } from './world'
+import { createPr, done, inspect, P1, review, runOf, turn, world } from './world'
 import type { World } from './world'
 
 const URL_ = 'https://relay.example.org'
@@ -85,9 +85,7 @@ test('an exact relay read works without an index row or mirror; an offline miss 
   w.store.clear()
   fake.index.clear()
   fake.calls.length = 0
-  const read = async (args: string) => String((await $.command.run({
-    command: 'pr-gate', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 120 },
-  }) as { text: string }).text)
+  const read = inspect($, w)
   const status = await read('status #41')
   expect(status).toContain('PR #41')
   expect(status).not.toContain('SECRET-TITLE')
@@ -98,7 +96,44 @@ test('an exact relay read works without an index row or mirror; an offline miss 
   env.PR_GATE_RELAY_TOKEN = 'unknown'
   expect(await read('log #41')).toContain('refused')
   expect(fake.calls.every(one => ['read', 'list', 'archives'].includes(String((one.body as { op: string }).op)))).toBe(true)
-  expect([w.store.size, w.prompts, w.spawned]).toEqual([0, [], []])
+})
+
+test('a refused relay never records a stand-down during inspection, even with a local mirror', async ($, on) => {
+  const { w, fake, $: engine } = setup(on)
+  on('env.get', (_$, e) => ({ value: e.name === 'PR_GATE_RELAY_URL' ? URL_ : e.name === 'PR_GATE_RELAY_TOKEN' ? 'unknown' : undefined }))
+  await saveRecord(engine, seed({ phase: 'post', pr: 41, slug: SLUG }))
+  fake.calls.length = 0
+  const read = inspect($, w)
+  for (const command of ['status', 'log', 'status #41', 'log #41']) expect(await read(command)).toContain('refused')
+  expect(fake.calls.every(one => ['read', 'list'].includes(String((one.body as { op: string }).op)))).toBe(true)
+})
+
+test('a missing pin keeps targeted inspection local without contacting a relay, even if HEAD opts in', async ($, on) => {
+  const { w, fake } = setup(on)
+  w.git.headRoster = SHARED
+  on('env.get', (_$, e) => ({ value: e.name === 'PR_GATE_RELAY_TOKEN' ? 'adam-token' : undefined }))
+  w.store.set(KEY, seed({ phase: 'post', pr: 41, slug: SLUG }))
+  const read = inspect($, w)
+  expect(await read('status #41')).toContain('local only')
+  expect(await read('log #42')).toContain('not visible here')
+  expect(fake.calls).toEqual([])
+})
+
+test('the relay archive of the selected PR is available to a checkout with no mirror', async ($, on) => {
+  const { w, $: engine } = setup(on)
+  on('env.get', (_$, e) => ({ value: e.name === 'PR_GATE_RELAY_URL' ? URL_ : e.name === 'PR_GATE_RELAY_TOKEN' ? 'adam-token' : undefined }))
+  const rec = seed({ phase: 'post', pr: 41, slug: SLUG, log: [{ at: 3, kind: 'end', text: 'archive of PR 41' }] })
+  await saveRecord(engine, rec)
+  await transact(engine, '/repo', 'feat/x', async tx => {
+    await tx.load()
+    await tx.archive(rec, 4)
+    await tx.save(seed({ phase: 'archived' }))
+  })
+  w.store.clear()
+  const read = inspect($, w)
+  expect(await read('status')).not.toContain('PR #41')
+  expect(await read('log #41')).toContain('archive of PR 41')
+  expect(await read('log #42')).toContain('History unavailable')
 })
 
 const finding = (id: string, title: string, extra: Partial<Finding> = {}): Finding => ({
