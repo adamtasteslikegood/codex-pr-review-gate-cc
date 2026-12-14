@@ -460,6 +460,37 @@ async function movesUntil(s: Setup, isStep: (body: Record<string, unknown>) => b
   s.fake.down = false
 }
 
+for (const step of ['moveTo', 'commit', 'moveDone']) {
+  test(`inspection after ${step} follows the lifecycle without finishing a move or merging unrelated logs`, async ($, on) => {
+    const s = setup(on)
+    const { w, fake, $: engine } = s
+    on('env.get', (_$, e) => ({ value: ({ PR_GATE_RELAY_TOKEN: 'adam-token', PR_GATE_RELAY_URL: URL_ } as Record<string, string>)[e.name] }))
+    await saveRecord(engine, seed())
+    await logEvent(engine, '/repo', 'feat/x', 'session', 'before move')
+    const entry = fake.index.get(SLUG)!.get('@feat/x')!
+    await movesUntil(s, body => body.op === step)
+    fake.index.get(SLUG)!.set('@feat/x', entry)
+    if (step === 'moveDone') fake.index.get(SLUG)!.delete('#7')
+    w.store.clear()
+    fake.calls.length = 0
+    const read = async (args: string) => String((await $.command.run({
+      command: 'pr-gate', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 120 },
+    }) as { text: string }).text)
+    const list = await read('status')
+    expect(list.split(entry.lifecycleId)).toHaveLength(2)
+    expect(list).toContain('#7')
+    expect(await read('log #7')).toContain('before move')
+    expect(await read('status --branch feat/x')).not.toContain(entry.lifecycleId)
+    if (step === 'moveDone') {
+      const source = fake.objects.get(OBJECT)!
+      fake.objects.set(OBJECT, { ...source, record: seed(), movedTo: undefined })
+      expect(await read('log #7')).not.toContain('before move')
+    }
+    expect(fake.calls.every(one => ['read', 'list', 'archives', 'filing'].includes(String((one.body as { op: string }).op)))).toBe(true)
+    expect([w.store.size, w.prompts, w.spawned]).toEqual([0, [], []])
+  })
+}
+
 test('a mismatched tombstone on the commit path stands down, and the relay is unchanged', async (_t, on) => {
   const { w, fake, $ } = setup(on)
   await saveRecord($, seed())

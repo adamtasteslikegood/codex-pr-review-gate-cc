@@ -77,6 +77,30 @@ const seed = (extra: Partial<LifecycleRecord> = {}): LifecycleRecord => ({
   ...extra,
 })
 
+test('an exact relay read works without an index row or mirror; an offline miss is not a definitive miss', async ($, on) => {
+  const { w, fake, $: engine } = setup(on)
+  const env: Record<string, string> = { PR_GATE_RELAY_TOKEN: 'adam-token', PR_GATE_RELAY_URL: URL_ }
+  on('env.get', (_$, e) => ({ value: env[e.name] }))
+  await saveRecord(engine, seed({ root: '/a', phase: 'post', pr: 41, slug: SLUG, findings: [SECRET], message: `R1-1: ${SECRET.title}` }))
+  w.store.clear()
+  fake.index.clear()
+  fake.calls.length = 0
+  const read = async (args: string) => String((await $.command.run({
+    command: 'pr-gate', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 120 },
+  }) as { text: string }).text)
+  const status = await read('status #41')
+  expect(status).toContain('PR #41')
+  expect(status).not.toContain('SECRET-TITLE')
+  expect(await read('status #42')).toContain('no record')
+  fake.down = true
+  expect(await read('log #41')).toContain('not visible here')
+  fake.down = false
+  env.PR_GATE_RELAY_TOKEN = 'unknown'
+  expect(await read('log #41')).toContain('refused')
+  expect(fake.calls.every(one => ['read', 'list', 'archives'].includes(String((one.body as { op: string }).op)))).toBe(true)
+  expect([w.store.size, w.prompts, w.spawned]).toEqual([0, [], []])
+})
+
 const finding = (id: string, title: string, extra: Partial<Finding> = {}): Finding => ({
   id,
   round: 1,

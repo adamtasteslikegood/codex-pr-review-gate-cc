@@ -48,6 +48,9 @@ export type World = {
     isOutside: boolean
     /** The checkout's root, as `rev-parse --show-toplevel` answers it: a second checkout of the same PR has its own (#29). */
     toplevel: string
+    origin?: string
+    worktrees?: string[]
+    commands?: string[]
     /** How many `git fetch` calls fail from now on, each with `fetchError` on stderr. */
     fetchFails: number
     fetchError: string
@@ -645,7 +648,9 @@ export function world(on: On): World {
       for (const one of e.argv.slice(2)) w.files.delete(one)
       return out('')
     }
+    w.git.commands?.push(args)
     if (args.startsWith('rev-parse --absolute-git-dir')) return out(`${w.git.toplevel}/.git\n`)
+    if (args === 'worktree list --porcelain -z') return out((w.git.worktrees ?? []).map(path => `worktree ${path}\0\0`).join(''))
     if (args.startsWith('fetch')) {
       w.git.fetches.push(args)
       await w.git.onFetch?.()
@@ -703,7 +708,7 @@ export function world(on: On): World {
       w.git.head = ff
       return out('')
     }
-    if (args.startsWith('remote get-url')) return out('https://github.com/me/repo.git\n')
+    if (args.startsWith('remote get-url')) return out(w.git.origin ?? 'https://github.com/me/repo.git\n')
     return out('')
   }
   on('process.run', async (_$, e) => fake(e))

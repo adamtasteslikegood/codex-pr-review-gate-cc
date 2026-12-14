@@ -1,10 +1,97 @@
 import { expect, test } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
 
-import { createPr, done, isHeld, P1, P2, review, runOf, TRAILER, turn, world } from './world'
+import { newRecord, roundOf } from '../hooks/lifecycle'
+import { recordKey } from '../hooks/store'
+import { createPr, done, isHeld, P1, P2, review, RUN, runOf, TRAILER, turn, world } from './world'
 import type { World } from './world'
 import type { LifecycleRecord } from '../types'
 
 const recordOf = (w: World): LifecycleRecord => w.stored('lifecycle:/repo:feat/x') as LifecycleRecord
+
+function worktrees($: Parameters<TestBody>[0], on: Parameters<typeof world>[0]) {
+  const w = world(on)
+  const a: LifecycleRecord = {
+    ...newRecord({ root: '/a', branch: 'feature/a', base: 'main', head: 'H1', tier: 'standard', tierWhy: 'x', lane: 'full', allowance: 2, at: 1 }),
+    slug: 'example/app', pr: 41, lifecycleId: 'L1', phase: 'post', postStatus: 'stopped', rounds: [roundOf({})],
+    log: [{ at: 1, kind: 'stop', text: 'paused in A' }], message: 'private details from A',
+  }
+  const b: LifecycleRecord = {
+    ...a, root: '/b', branch: 'feature/b', head: 'H2', pr: 42, lifecycleId: 'L2', phase: 'ready', message: undefined,
+    log: [{ at: 2, kind: 'end', text: 'finished in B' }],
+  }
+  const put = (rec: LifecycleRecord) => w.store.set(recordKey(rec.root, rec.branch), rec)
+  put(b)
+  put(a)
+  Object.assign(w.git, { origin: 'https://github.com/Example/App.git', toplevel: b.root, branch: b.branch, head: b.head, worktrees: ['/b', '/a'], commands: [] })
+  on('state.get', RUN, () => ({ value: { value: { root: a.root, branch: a.branch, headSha: a.head, status: 'stopped', round: 2 } } } as never))
+  const read = async (args: string) => {
+    const before = JSON.stringify([...w.store])
+    const result = await $.command.run({ command: 'pr-gate', args, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 120 } })
+    expect(JSON.stringify([...w.store])).toBe(before)
+    expect([w.prompts, w.spawned, w.gh.calls, w.written]).toEqual([[], [], [], []])
+    expect(w.git.commands?.filter(cmd => !/^(rev-parse |remote get-url |show refs\/remotes\/origin\/|worktree list )/.test(cmd))).toEqual([])
+    return String((result as { text: string }).text)
+  }
+  return { a, b, put, read, w }
+}
+
+test('status lists both worktrees in order, marking the checkout, not the stopped run', async ($, on) => {
+  const { read } = worktrees($, on)
+  const text = await read('status')
+  expect(text).toMatch(/#41 .*feature\/a.*post.*H1.*L1/)
+  expect(text).toMatch(/current.*#42 .*feature\/b.*ready.*H2.*L2/)
+  expect(text.indexOf('#41')).toBeLessThan(text.indexOf('#42'))
+  expect(text).not.toContain('private details')
+  expect(text).toContain('local only')
+  expect(await read('log')).toContain('finished in B')
+})
+
+test('status and log #41 select only L1, even with another repository’s #41 and the same branch on a fork', async ($, on) => {
+  const { a, put, read } = worktrees($, on)
+  put({ ...a, root: '/other', slug: 'other/app', lifecycleId: 'L3' })
+  put({ ...a, root: '/fork', pr: 43, lifecycleId: 'L4', headPlace: { repo: 'fork/app', branch: a.branch }, log: [] })
+  const log = await read('log #41')
+  expect(log).toContain('paused in A')
+  expect(log).not.toContain('finished in B')
+  const status = await read('status #41')
+  expect(status).toContain('L1')
+  expect(status).toContain('1/2 rounds used')
+  expect(status).not.toContain('feature/b')
+  expect(await read('status #43')).toContain('L4')
+})
+
+test('missing, malformed and ambiguous selectors never return the default record', async ($, on) => {
+  const { a, put, read, w } = worktrees($, on)
+  w.store.delete(recordKey(a.root, a.branch))
+  for (const args of ['status #41', 'log #41']) {
+    const text = await read(args)
+    expect(text).toContain('not visible here')
+    expect(text).not.toContain('feature/b')
+  }
+  for (const args of ['log --branch', 'status #0', 'log #41 extra', 'status --branch feature/a:owner', 'log #bad', 'status #9007199254740993']) {
+    expect(await read(args)).toContain('Usage:')
+  }
+  put(a)
+  put({ ...a, root: '/copy', lifecycleId: 'L3' })
+  expect(await read('log #41')).toContain('ambiguous')
+  w.git.origin = ''
+  expect(await read('status #41')).not.toContain('private details')
+  w.store.clear()
+  expect(await read('status')).toContain('No live lifecycle')
+})
+
+test('a branch selector only names a pre-PR lifecycle and refuses two distinct lives of the same branch', async ($, on) => {
+  const { a, put, read, w } = worktrees($, on)
+  const pre: LifecycleRecord = { ...a, root: '/fresh', slug: undefined, phase: 'pre', pr: undefined, lifecycleId: 'new', log: [] }
+  w.git.worktrees?.push(pre.root)
+  put(pre)
+  expect(await read('status --branch feature/a')).toContain('new')
+  expect(await read('log --branch feature/a')).not.toContain('paused in A')
+  expect(await read('status #41')).toContain('L1')
+  put({ ...pre, root: '/b', lifecycleId: 'second' })
+  expect(await read('log --branch feature/a')).toContain('ambiguous')
+})
 
 // Machine load: 1 engine step, no real wait (spec §7.3).
 test('a PR to a gated base is held and starts the gate; a clean review opens it', { timeoutMs: 15_000 }, async ($, on) => {
