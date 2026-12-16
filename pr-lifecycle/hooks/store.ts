@@ -692,7 +692,7 @@ const postAuthority = (relay: Relay): string => {
 }
 const postKey = (rec: LifecycleRecord): string => `${recordKey(rec.root, rec.branch)}:relay-post`
 const postScope = (rec: LifecycleRecord): string => JSON.stringify([rec.slug, rec.branch, rec.pr, rec.base, rec.lifecycleId])
-const postId = (one: Waiver): string => JSON.stringify([one.scope, one.head, one.by, one.at, one.reason])
+const postId = (one: Waiver): string => JSON.stringify([one.scope, one.head, one.by, one.at, one.reason, one.prAtIssue === undefined ? 'legacy' : one.prAtIssue])
 
 export async function confirmMergePost($: Engine, rec: LifecycleRecord, pr: number, head: string): Promise<PostProof> {
   const { root, branch, relayRev } = rec
@@ -702,7 +702,8 @@ export async function confirmMergePost($: Engine, rec: LifecycleRecord, pr: numb
   if (origin?.host !== 'github.com' || origin.slug !== rec.slug.toLowerCase()) return 'conflict'
   const scope = postScope(rec)
   const key = keyOf(rec)
-  const posts = rec.waivers.filter(one => one.scope === 'post' && one.head === head).map(postId)
+  const posts = rec.waivers.filter(one => one.scope === 'post' && one.head === head &&
+    (one.prAtIssue === null || (one.prAtIssue ?? rec.pr) === pr)).map(postId)
   const unchanged = (latest?: LifecycleRecord) => latest && postScope(latest) === scope && keyOf(latest) === key &&
     latest.relayRev === relayRev && latest.phase === rec.phase && latest.head === rec.head &&
     JSON.stringify(latest.waivers) === JSON.stringify(rec.waivers) && JSON.stringify(latest.findings) === JSON.stringify(rec.findings)
@@ -724,6 +725,7 @@ export async function confirmMergePost($: Engine, rec: LifecycleRecord, pr: numb
     }
     if ('refused' in answer || answer.status !== 200) return remember(prior, 'conflict')
     const { rev, record } = answer.json
+    if (relayRev === 0 && rev === 0 && record === null && !receipt) return 'missing'
     const remote = record as LifecycleRecord | null
     if (typeof rev !== 'number' || !Number.isSafeInteger(rev) || rev <= 0 || rev < relayRev ||
       remote?.version !== 1 || remote.phase === 'archived' || postScope(remote) !== scope ||

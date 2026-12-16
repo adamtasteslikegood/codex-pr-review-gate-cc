@@ -861,7 +861,8 @@ const judgeMerge = async ($: Engine, action: PrAction): Promise<string | undefin
   // The same predicate as the controller's ready (R39): ready for this head, and nothing holds the merge.
   if (ready) {
     // A trusted reviewer is never waited for (R76): what it posted after ready is triaged before the merge, never merged past.
-    const late = await untriagedFeedback($, rec)
+    const readOnly = rec.relayRev !== undefined && rec.waivers.some(one => one.scope === 'post')
+    const late = await untriagedFeedback($, rec, readOnly)
     if (late === undefined) {
       return [
         `pr-gate: ${action.via} is held: gh could not read PR #${pr.number}'s reviews, so the guard cannot tell whether any arrived ` +
@@ -1493,7 +1494,8 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
           }),
         }
         : one
-    return { ...base, waivers: [...base.waivers, { scope: 'post' as const, head: at, reason, by: origin, at: now }] }
+    const waiver = { scope: 'post' as const, prAtIssue: pr?.number ?? base.pr ?? null, head: at, reason, by: origin, at: now }
+    return { ...base, waivers: [...base.waivers, waiver] }
   }, { isPure: true })
   // The review the waiver settles stops collecting, as a pre waiver ends a pre run (R62).
   if (isOurs && run.lifecycle === 'post') await finish($, run.id, 'waived', `Waived: ${reason}`, false, false, driver)
