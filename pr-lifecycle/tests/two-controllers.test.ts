@@ -257,6 +257,34 @@ for (const change of ['same', 'replacement', 'new lease', 'installing']) {
 }
 
 for (const action of ['stop', 'waive-post']) {
+  test(`pane ${action} keeps its original lease when allow takes a new one between save and finish`, async ($, on) => {
+    const { fake, a, w, seen } = await stoppedPR($, on)
+    expect((await say($, 'resume #7')).text).toContain('Lifecycle resumed')
+    const ui = await $.ui.mount({
+      plugin: 'pr-lifecycle', surface: 'terminal', component: 'Pane', requestId: 'pr-lifecycle',
+      props: { title: 'PR lifecycle', isFocused: true, bodyColumns: 60, placement: 'dock', scroll: { top: 0, bodyRows: 40, rows: 40 } as never, view: {} as never },
+    })
+    const before = seen.length
+    const original = fake.objects.get(PR_OBJECT)?.lease?.token
+    let replacement: number | undefined
+    w.beforeRead = async key => {
+      if (key !== recordKey(ROOT_A, PR_BRANCH)) return
+      const stored = recordIn(a)
+      if (action === 'stop' ? stored.attempts === 0 : !stored.waivers.length) return
+      w.beforeRead = undefined
+      await say($, 'allow 1 replacement')
+      replacement = fake.objects.get(PR_OBJECT)?.lease?.token
+    }
+    await ui.press({ key: action })
+    if (action !== 'stop') await ui.input({ key: 'reason', text: 'checked' })
+    expect(replacement).toBeGreaterThan(original ?? Infinity)
+    expect(w.run?.status).toBe(action === 'stop' ? 'stopped' : 'waived')
+    await w.clock.advance(2000)
+    expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe(replacement)
+    expect(opsOf(seen.slice(before))).not.toContain('releaseIf#=200')
+    await ui.unmount()
+  })
+
   for (const timing of ['none', 'before delivery', 'in flight']) {
     test(`pane ${action} releases the confirming beat's identity only (same-session take: ${timing})`, async ($, on) => {
       const { fake, a, w, seen } = await stoppedPR($, on)

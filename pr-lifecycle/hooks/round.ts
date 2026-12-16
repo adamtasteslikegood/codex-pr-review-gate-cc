@@ -1263,11 +1263,7 @@ export async function finish(
   if (paneRecord) {
     if (status === 'stopped' && !pane?.attemptSaved) return null
     const { root, branch } = paneRecord
-    if (pane && paneRecord.relayRev !== undefined) {
-      const lease = await beatLease($, root, branch, async () => false)
-      if (!('mine' in lease)) return null
-      pane.lease = lease.mine
-    }
+    if (paneRecord.relayRev !== undefined && !('mine' in await beatLease($, root, branch, async () => false))) return null
     if (await isOwnedElsewhere($, root, branch) || !samePaneRecord(paneRecord, await loadRecord($, root, branch))) return null
   }
   let isEnded = false
