@@ -360,10 +360,13 @@ for (const command of ['waive post maintenance', 'reset']) {
   test(`R119: ${command} cleans up its own fresh claim on the resumed run`, async ($, on) => {
     const { fake, w, seen } = await stoppedPR($, on)
     await say($, 'resume #7')
+    const from = seen.length
     await say($, command)
     await w.clock.advance(2000)
     expect(w.run?.status).not.toBe('running')
-    expect(opsOf(seen)).toContain('take#=200')
+    const acquired = opsOf(seen.slice(from).filter(one => one.op === 'take' || one.op === 'claim'))
+    expect(acquired).toEqual([command === 'reset' ? 'take#=200' : 'claim#=200'])
+    expect(opsOf(seen.slice(from))).toContain('releaseIf#=200')
     expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
   })
 }

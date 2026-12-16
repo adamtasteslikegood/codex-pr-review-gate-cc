@@ -591,6 +591,36 @@ for (const replaced of [false, true]) {
   })
 }
 
+test('waive post refuses a shared preflight that loses access without saving a waiver', async ($, on) => {
+  const { w, seen, env } = await mergeWorld(on)
+  env.PR_GATE_RELAY_TOKEN = 'refused'
+  const before = seen.length
+  const reply = await say($, 'waive post already reviewed')
+  expect(reply.text).toContain('No post waiver was recorded.')
+  expect((w.stored(KEY) as LifecycleRecord).waivers).toEqual([])
+  expect(seen.slice(before).some(one => ['take', 'claim', 'commit', 'releaseIf'].includes(one.op))).toBe(false)
+})
+
+test('waive post cannot credit an archived revision for a new waiver whose write was lost', async ($, on) => {
+  const { w, fake } = relayed(on)
+  await $.tool.call(createPr)
+  await say($, 'reset')
+  const archived = w.stored(KEY) as LifecycleRecord
+  expect(archived.phase).toBe('archived')
+  expect(archived.relayRev).toBeGreaterThan(0)
+  w.gh.hasPr = true
+  const send = fake.fetch
+  fake.fetch = async (url, init) => {
+    const body = JSON.parse(bodyText(init) ?? '{}') as { op?: string }
+    if (body.op === 'commit') throw new Error('dropped')
+    return send(url, init)
+  }
+  const reply = await say($, 'waive post already reviewed')
+  expect(w.stored(`${KEY}:relay-pending`)).toBe(true)
+  expect(reply.text).toContain('pending relay confirmation')
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+})
+
 test('waive post refuses a stale shared commit without retrying or ending the review', { timeoutMs: 15_000 }, async ($, on) => {
   const { w, fake, seen } = relayed(on)
   await $.tool.call(createPr)
