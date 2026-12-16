@@ -976,6 +976,41 @@ test('R120: a post issued before a PR exists keeps its head coverage without inf
 })
 
 for (const prAtIssue of [1, null]) {
+  test(`R121: an exact branch receipt (PR at issue: ${prAtIssue}) can survive a branch-only outage, not a refusal or occupied PR`, async ($, on) => {
+    const { w, fake, seen, mirror, after } = await mergeWorld(on, { pr: undefined, phase: 'pre', waivers: [{ ...post, prAtIssue }] })
+    const send = fake.fetch
+    const start = seen.length
+    let status = 503
+    fake.fetch = async (url, init) => url === `${URL_}${PATH}`
+      ? { status, ok: false, headers: {}, text: '{}' }
+      : send(url, init)
+    expect((await $.tool.call(merge)).deny).toBeUndefined()
+    expect(opsOf(seen.slice(start))).toEqual(['read#'])
+    const saved = mirror()
+    after.fn = async one => {
+      if (one.op === 'read' && one.at === '#') w.store.set(KEY, { ...saved, findings: security })
+    }
+    expect((await $.tool.call(merge)).deny).toContain('confirm')
+    expect(mirror().findings).toEqual(security)
+    after.fn = undefined
+    w.store.set(KEY, { ...saved, waivers: [{ ...post, prAtIssue, reason: 'changed' }] })
+    expect((await $.tool.call(merge)).deny).toContain('confirm')
+    w.store.set(KEY, saved)
+    status = 403
+    expect((await $.tool.call(merge)).deny).toContain('confirm')
+    status = 503
+    expect((await $.tool.call(merge)).deny).toContain('confirm')
+    const unavailable = fake.fetch
+    fake.fetch = send
+    expect((await $.tool.call(merge)).deny).toBeUndefined()
+    fake.fetch = unavailable
+    const record = { ...seed(), slug: SLUG, pr: 1, phase: 'post' }
+    expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 0, record })).toBe(200)
+    expect((await $.tool.call(merge)).deny).toContain('confirm')
+    expect(opsOf(seen.slice(start))).toEqual(['read#', 'read#', 'read@', 'read#', 'read#'])
+    expect(w.opened).toEqual([merge.command, merge.command])
+  })
+
   test(`R121: a shared branch post (PR at issue: ${prAtIssue}) needs a live empty PR read every time, without replaying pending changes`, async ($, on) => {
     const { w, engine, fake, seen, mirror } = await mergeWorld(on, { pr: undefined, phase: 'pre', waivers: [{ ...post, prAtIssue }] })
     fake.down = true
