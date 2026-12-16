@@ -432,7 +432,8 @@ ledger. It is opt-in per repo and **off unless the base's `.github/pr-gate.json`
   record, finish that review instead. A waiver acknowledged on the PR record itself can still count offline. A pending local waiver
   alone never releases review or optional CI. Older shared waivers missing the original PR information need reissuance or review.
 - **Lease.** One driver per PR holds a 120 s lease, beaten every 60 s. An interactive session of the same principal can take a live
-  lease over (R105); a headless one, or another principal, waits for a lapse. A service token is one principal, so every machine that
+  lease over (R105), except for explicit PR resume (R117) and typed `waive post` (R118); a headless one, or another principal,
+  waits for a lapse. A service token is one principal, so every machine that
   shares it can take over from the others. A session that loses the lease starts nothing and stands down. A plain
   stale-revision conflict keeps the run, and the next tick recovers from the relay's record. Cleanup keeps the original object,
   holder, token and lease ID, even when a prompt or retry waits (R119). It never releases a newer lease. With an older relay or plugin,
@@ -680,7 +681,7 @@ transcript or above the prompt, depending on the host.
 | `/pr-gate resume [base]` | continue the current branch's lifecycle; before the PR opens, an optional base sets the scope |
 | `/pr-gate resume #41` | continue only PR 41's existing lifecycle, or say where to run the command |
 | `/pr-gate waive pre <reason>` | let this commit's PR open without the pre-PR review, to the base the record has now, or with no record the repository's default branch (it covers that base only); post-PR review still runs. Refused while a security P1 holds |
-| `/pr-gate waive post <reason>` | let this head merge without the review, and stop the post-PR review in flight; a security P1 needs its own waiver first |
+| `/pr-gate waive post <reason>` | waive review for the PR head and stop post-PR review in flight; wait for completed answers to be classified and for shared ownership (R118). A security P1 needs its own waiver first |
 | `/pr-gate waive [<branch>:]<findingId> <reason>` | release one finding that holds the merge (open, reported fixed, re-verify owed, rebutted, deferred or disputed) from the merge test; the usual case is a finding the gate cannot file, a security one (R92). `<branch>:` names a merged lifecycle of another branch whose security finding blocks its archive; an id that matches more than one lifecycle is refused, and the refusal names each with its qualified command |
 | `/pr-gate allow <n> <reason>` | add 1 to 5 review rounds |
 | `/pr-gate reset` | archive the record under its own key, history kept, and start fresh |
@@ -701,7 +702,7 @@ switches branches, creates a worktree or stashes changes for a selector. `--bran
 
 With the shared store, explicit resume needs this checkout's matching mirror and a current read of the
 PR object. A list entry, interrupted move, pending local changes or offline mirror alone cannot authorize it.
-For **shared `/pr-gate resume #41` only** (R117), an interactive session claims the lease without
+For **shared `/pr-gate resume #41`** (R117), an interactive session claims the lease without
 taking it from another driver, even one signed in as the same person. It needs a confirmed relay heartbeat
 before dispatch, including later rounds, filings and the final prompt. A failed beat stops the run instead
 of authorizing work from a cached lease or offline mirror. Wait for connectivity and for the holder to
@@ -728,6 +729,17 @@ command run is refused. Each waiver records who, when, head, scope and reason,
 and covers its scope at that head; a new code commit needs a new one (a finding
 waiver lapses only when that finding's file changes). `reset` keeps what a
 fresh start must not repeat: feedback already answered is not answered again.
+
+**Typed `/pr-gate waive post` (R118).** If a reviewer has answered but the gate has not yet classified
+or discarded that answer, wait and retry. If a finding still in triage needs a named waiver, wait for
+triage to record its ID first. The command covers the head GitHub reports even when the record is behind (R80).
+On a shared review, run the command in a checkout with the PR's mirror. It claims the lease without
+taking it from another session, even your own. When no shared PR record or lease exists, a branch-only
+waiver keeps the PR number observed at issuance (R120), without moving the record.
+If another session holds it or ownership cannot be confirmed, wait for release or expiry and reconnect
+if needed, then retry. A refusal after a claim leaves the lease to expire rather than risking a newer lease.
+If the relay does not confirm the waiver write, the command reports it as pending and pauses the review
+without a merge instruction. After reconnecting, check `/pr-gate status` and resume the review.
 
 A PR merged or closed outside the gate ends its lifecycle the same way: when a
 poll, the triage step, a session start, `/pr-gate` or `resume` reads it merged

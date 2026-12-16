@@ -694,6 +694,13 @@ const postKey = (rec: LifecycleRecord): string => `${recordKey(rec.root, rec.bra
 const postScope = (rec: LifecycleRecord): string => JSON.stringify([rec.slug, rec.branch, rec.pr, rec.base, rec.lifecycleId])
 const postId = (one: Waiver): string => JSON.stringify([one.scope, one.head, one.by, one.at, one.reason, one.prAtIssue === undefined ? 'legacy' : one.prAtIssue])
 
+export async function acknowledgedPost($: Engine, rec: LifecycleRecord, waiver: Waiver): Promise<boolean> {
+  const receipt = await $.store.get(postKey(rec)) as PostReceipt | undefined
+  if (!receipt || receipt.conflict || receipt.scope !== postScope(rec) || receipt.key !== keyOf(rec) || receipt.rev !== rec.relayRev) return false
+  const relay = await relayOf($, rec.root, rec.base)
+  return !('local' in relay) && receipt.authority === postAuthority(relay) && receipt.posts.includes(postId(waiver))
+}
+
 export async function confirmMergePost($: Engine, rec: LifecycleRecord, pr: number, head: string): Promise<PostProof> {
   const { root, branch, relayRev } = rec
   if (relayRev === undefined) return 'confirmed'
