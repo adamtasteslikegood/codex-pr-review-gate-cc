@@ -93,7 +93,7 @@ import type { Config, RecordKey } from './round'
 import { renderPane } from './pane'
 import { keyPath, relayCall, relayOf } from './relay'
 import {
-  confirmMergePost, inspectionOrigin, inspectRecords, latestArchive, liveRecords, loadRecord, logEvent, relayLog, RelayRefused, releaseLease,
+  acknowledgedPost, confirmMergePost, inspectionOrigin, inspectRecords, latestArchive, liveRecords, loadRecord, logEvent, relayLog, RelayRefused, releaseLease,
   stuckFilings, transact, updateRecord, upsertRecord,
 } from './store'
 import type { Inspection, LeaseIdentity, RelayLine, RelayLog } from './store'
@@ -1518,8 +1518,14 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
     return why
   }
   let driver: { lease?: LeaseIdentity } | undefined
+  const failedPost = async (error: unknown): Promise<undefined> => {
+    if (isKeptBy(error) || await isStoodDownBy($, { root, branch }, error)) return undefined
+    throw error
+  }
   if (stored?.relayRev !== undefined) {
-    refusal = await transact($, root, branch, async tx => recheckPost(await tx.load()))
+    const checked = await transact($, root, branch, async tx => ({ refusal: await recheckPost(await tx.load()) })).catch(failedPost)
+    if (!checked) return changed
+    refusal = checked.refusal
     if (refusal !== undefined) return refusal
     driver = await claimDriver($, root, branch, { postWaiver: 'shared' })
     if (!driver) {
@@ -1550,10 +1556,7 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
         : one
     const waiver = { scope: 'post' as const, prAtIssue: pr?.number ?? base.pr ?? null, head: at, reason, by: origin, at: now }
     return { ...base, waivers: [...base.waivers, waiver] }
-  }).catch(async (error: unknown) => {
-    if (isKeptBy(error) || await isStoodDownBy($, { root, branch }, error)) return undefined
-    throw error
-  })
+  }).catch(failedPost)
   try {
     const written = await savePost()
     if (!written) return refusal ?? changed
@@ -1562,9 +1565,8 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
       if (!saved || saved.lifecycleId !== written.lifecycleId || saved.generation !== written.generation || saved.pr !== written.pr ||
           saved.phase === 'archived') return `/${COMMAND}: the review changed before confirmation. Check /${COMMAND} status.`
       const waiver = saved.waivers[written.waivers.length - 1]
-      if (saved.relayRev === undefined || saved.relayRev <= (written.relayRev ?? 0) ||
-          waiver?.scope !== 'post' || waiver.prAtIssue !== (pr?.number ?? written.pr ?? null) ||
-          waiver.at !== now || waiver.head !== at || waiver.by !== origin || waiver.reason !== reason) {
+      if (saved.relayRev === undefined || waiver?.scope !== 'post' || waiver.prAtIssue !== (pr?.number ?? written.pr ?? null) ||
+          waiver.at !== now || waiver.head !== at || waiver.by !== origin || waiver.reason !== reason || !(await acknowledgedPost($, saved, waiver))) {
         const message = `Waiver pending relay confirmation. Check /${COMMAND} status after reconnecting, then resume the review.`
         if (expected) {
           const stopped = await patch($, expected.id, one => ({
