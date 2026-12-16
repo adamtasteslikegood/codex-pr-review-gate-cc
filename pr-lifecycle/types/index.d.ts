@@ -213,6 +213,7 @@ export type RoundRecord = {
 /** A finding waiver lapses when its finding's file changes after it was given (R55): `lapsedHead` is the head that changed it. */
 export type Waiver = {
   scope: 'pre' | 'post' | 'finding'
+  prAtIssue?: number | null
   findingId?: string
   head: string
   /** A pre waiver's base: it lets a PR open only to that base (R1-1). One without it matches none. */

@@ -2249,7 +2249,7 @@ export async function gatherStanding(
 }
 
 /** Everything GitHub holds for the PR now. Only these polls establish that feedback arrived. */
-async function fetchFeedback($: Engine, rec: LifecycleRecord): Promise<Fetched> {
+async function fetchFeedback($: Engine, rec: LifecycleRecord, readOnly = false): Promise<Fetched> {
   const fail = (why: string): Fetched => ({ isOk: false, why, feedback: [], checks: [], prHead: rec.head })
   if (rec.pr === undefined || rec.slug === undefined) return fail('the PR number or repository is not known')
   // Without this machine's login its own replies would read as reviewer coverage: look it up again, else fail closed.
@@ -2259,7 +2259,7 @@ async function fetchFeedback($: Engine, rec: LifecycleRecord): Promise<Fetched> 
     self = who.exitCode === 0 ? who.stdout.trim() : ''
     if (self === '') return fail('gh did not say which gh login this machine uses, so its own replies cannot be told from reviews; check gh auth login')
     const found = self
-    await updateRecord($, rec.root, rec.branch, one => ({ ...one, self: found }), { isPure: true })
+    if (!readOnly) await updateRecord($, rec.root, rec.branch, one => ({ ...one, self: found }), { isPure: true })
   }
   const pr = await $.process.run(['gh', 'pr', 'view', String(rec.pr), '--json', 'headRefOid,state,headRefName,headRepository,headRepositoryOwner,isCrossRepository'], {
     cwd: rec.root,
@@ -2295,7 +2295,7 @@ async function fetchFeedback($: Engine, rec: LifecycleRecord): Promise<Fetched> 
   }
   // Where the head branch lives, kept for the steps that read push times without asking gh for the PR (#24).
   const place = { ...rec.headPlace, ...where }
-  if (JSON.stringify(place) !== JSON.stringify(rec.headPlace ?? {})) {
+  if (!readOnly && JSON.stringify(place) !== JSON.stringify(rec.headPlace ?? {})) {
     await updateRecord($, rec.root, rec.branch, one => ({ ...one, headPlace: place }), { isPure: true })
   }
   const at = `repos/${rec.slug}`
@@ -2310,16 +2310,17 @@ async function fetchFeedback($: Engine, rec: LifecycleRecord): Promise<Fetched> 
   const bad = [reviews, inline, comments, checks].find(one => !one.isOk)
   if (bad !== undefined) return fail(`gh api failed (${bad.err.slice(0, 160)}); check gh auth login, rate limits and the network`)
   // Pending review requests only add waits (R89): a failed read lists none, and the round goes on by its other signals.
-  if (!requests.isOk) await logEvent($, rec.root, rec.branch, 'head', `could not read requested reviewers: ${requests.err.slice(0, 160)}`)
+  if (!requests.isOk && !readOnly) await logEvent($, rec.root, rec.branch, 'head', `could not read requested reviewers: ${requests.err.slice(0, 160)}`)
   // A required check some CI posts as a commit status, not a check run (R89): without it, its context would never finish and every
   // round would wait out the cap. A failed or unreadable read falls back to check runs only, and the log says so.
   let statuses: Check[] = []
-  if (!status.isOk) await logEvent($, rec.root, rec.branch, 'check', `could not read commit statuses: ${status.err.slice(0, 160)}; check runs only`)
-  else {
+  if (!status.isOk) {
+    if (!readOnly) await logEvent($, rec.root, rec.branch, 'check', `could not read commit statuses: ${status.err.slice(0, 160)}; check runs only`)
+  } else {
     try {
       statuses = readStatuses(status.out).map(one => ({ ...one, isStatus: true }))
     } catch {
-      await logEvent($, rec.root, rec.branch, 'check', 'could not read commit statuses: unreadable JSON from gh; check runs only')
+      if (!readOnly) await logEvent($, rec.root, rec.branch, 'check', 'could not read commit statuses: unreadable JSON from gh; check runs only')
     }
   }
   // A proxy's error page or a cut-off page is not "no feedback" (R12): the poll fails closed.
@@ -2899,8 +2900,8 @@ async function beginTriage($: Engine, id: string, isFromCommand = false, isMidCo
  * Review feedback on the PR that no round has triaged: a trusted reviewer, never waited for (R76), can post after the lifecycle
  * was ready. undefined when GitHub could not be read.
  */
-export async function untriagedFeedback($: Engine, rec: LifecycleRecord): Promise<Feedback[] | undefined> {
-  const got = await fetchFeedback($, rec)
+export async function untriagedFeedback($: Engine, rec: LifecycleRecord, readOnly = false): Promise<Feedback[] | undefined> {
+  const got = await fetchFeedback($, rec, readOnly)
   if (!got.isOk) return undefined
   const known = new Set(rec.findings.flatMap(one => (one.externalId === undefined ? [] : [one.externalId])))
   return got.feedback.filter(one => one.isFinding && !rec.processed.includes(one.id) && !known.has(one.id))
