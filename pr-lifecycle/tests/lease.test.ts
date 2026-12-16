@@ -568,15 +568,15 @@ for (const replaced of [false, true]) {
     await $.tool.call(createPr)
     const original = fake.objects.get(PR_OBJECT)?.lease?.token
     expect(await breakLease(fake, PR_PATH)).toBe(200)
-    const engine = engineOf(w, fake, w.store, 'session-1')
     const from = seen.length
     let claimed: number | undefined
     after.fn = async one => {
       if (one.op === 'claim') claimed = fake.objects.get(PR_OBJECT)?.lease?.token
-      if (one.op === 'commit' && replaced && claimed !== undefined) {
-        after.fn = undefined
-        await claimLease(engine, '/repo', 'feat/x', true)
-      }
+    }
+    w.beforeRead = async key => {
+      if (!replaced || key !== KEY || !(w.stored(KEY) as LifecycleRecord).waivers.length) return
+      w.beforeRead = undefined
+      await say($, 'allow 1 replacement')
     }
     expect((await say($, 'waive post reviewed by hand')).text).toContain('waived post-PR review')
     expect(claimed).toBeGreaterThan(original ?? Infinity)
