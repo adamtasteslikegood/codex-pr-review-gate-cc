@@ -246,9 +246,9 @@ holds the merge again until the new head is reviewed.
 waived, the guard reads the PR head's checks with `gh pr checks <n> --json
 name,state,bucket`. A failing or cancelled check, or one still running, holds
 the merge; the refusal names the checks and tells the agent to fix them, rerun
-a flaky one, or wait for the running ones. No waiver releases this hold: a
-`waive post` covers the review, not CI. A PR with no checks merges. Checks gh
-cannot read hold the merge (fail closed), with gh's error.
+a flaky one, or wait for the running ones. A valid `waive post` sets aside
+only checks GitHub does not require (R86). A required check that has not
+reported still holds. Checks gh cannot read hold the merge, with gh's error.
 
 ### Who decides
 
@@ -426,6 +426,11 @@ ledger. It is opt-in per repo and **off unless the base's `.github/pr-gate.json`
   Without one, calls answer 403 and the checkout stands down.
 - **Records.** Pre-PR records are kept under the branch and move to the PR when it exists (R103). Every relay commit is mirrored in the
   local store, which is where fallback starts.
+- **Post waivers at merge.** The guard needs confirmation of the exact shared waiver (R120). If the waiver is still on the branch,
+  another checkout can start a separate review on the PR. Each merge attempt must also reach the relay and find the target PR record
+  empty, even if the PR number was known when the waiver was issued (R121). Retry online after an outage. If the PR already has a
+  record, finish that review instead. A waiver acknowledged on the PR record itself can still count offline. A pending local waiver
+  alone never releases review or optional CI. Older shared waivers missing the original PR information need reissuance or review.
 - **Lease.** One driver per PR holds a 120 s lease, beaten every 60 s. An interactive session of the same principal can take a live
   lease over (R105); a headless one, or another principal, waits for a lapse. A service token is one principal, so every machine that
   shares it can take over from the others. A session that loses the lease starts nothing and stands down. A plain
