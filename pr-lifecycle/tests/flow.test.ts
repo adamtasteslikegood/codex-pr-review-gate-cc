@@ -1813,6 +1813,17 @@ test('waive post still accepts non-security feedback in late triage after ready'
   expect((await runOf(w)).status).toBe('waived')
 })
 
+test('waive post checks the locked base even when no run is in flight', async ($, on) => {
+  const w = world(on)
+  await toReady($, w)
+  w.gh.onPrView = async () => {
+    w.gh.onPrView = undefined
+    w.store.set(KEY, { ...await recordOf(w), base: 'main' })
+  }
+  expect((await say($, 'waive post reviewed by hand')).text).toContain('No post waiver was recorded.')
+  expect((await recordOf(w)).waivers).toEqual([])
+})
+
 test('waive post refuses a different PR on the same branch even with no run in flight', async ($, on) => {
   const w = world(on)
   await toReady($, w)

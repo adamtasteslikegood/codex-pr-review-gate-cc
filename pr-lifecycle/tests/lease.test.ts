@@ -591,6 +591,28 @@ for (const replaced of [false, true]) {
   })
 }
 
+test('waive post refuses a retargeted PR before claiming the shared review', async ($, on) => {
+  const { w, fake, seen } = relayed(on)
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'PASS')))
+  await $.tool.call(createPr)
+  await w.clock.advance(1000)
+  const from = seen.length
+  const prompts = w.prompts.length
+  const lease = fake.objects.get(PR_OBJECT)?.lease
+  w.gh.base = 'main'
+  const reply = await say($, 'waive post reviewed by hand')
+  expect(reply.text).toContain('reviewed for dev')
+  expect(reply.text).toContain('now targets main')
+  expect(reply.text).toContain('No post waiver was recorded.')
+  expect(seen.slice(from).filter(one => ['claim', 'take', 'commit', 'releaseIf'].includes(one.op))).toEqual([])
+  expect(fake.objects.get(PR_OBJECT)?.lease).toEqual(lease)
+  expect(w.run?.status).toBe('running')
+  expect((w.stored(KEY) as LifecycleRecord).waivers).toEqual([])
+  await w.clock.advance(1000)
+  expect(w.prompts).toHaveLength(prompts)
+})
+
 test('waive post refuses a shared preflight that loses access without saving a waiver', async ($, on) => {
   const { w, seen, env } = await mergeWorld(on)
   env.PR_GATE_RELAY_TOKEN = 'refused'
