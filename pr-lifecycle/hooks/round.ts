@@ -3425,6 +3425,7 @@ const continues = (current: Run | null, prior: Run): boolean =>
 
 async function installRun($: Engine, run: Run, expected: LifecycleRecord, target?: ResumeTarget, prior?: Run): Promise<boolean> {
   if (!target) {
+    if (prior) return await patch($, prior.id, current => continues(current, prior) ? run : current) === run
     await update($, runAtom, () => run)
     return true
   }
@@ -3432,16 +3433,21 @@ async function installRun($: Engine, run: Run, expected: LifecycleRecord, target
   if (!(await boundary($, key))) return false
   run.resumeTarget = target
   let installed = false
-  await updateRecord($, target.root, target.branch, async one => {
-    if (!matchesResume(target, one) || one.postStatus !== expected.postStatus || JSON.stringify(one.findings) !== JSON.stringify(expected.findings)) return one
-    if (await isOwnedElsewhere($, target.root, target.branch)) return one
-    await update($, runAtom, current => {
-      if (prior ? !continues(current ?? null, prior) : current?.status === 'running') return current ?? null
-      installed = true
-      return run
+  const release = prior ? await reserveRunWrite() : undefined
+  try {
+    await updateRecord($, target.root, target.branch, async one => {
+      if (!matchesResume(target, one) || one.postStatus !== expected.postStatus ||
+          JSON.stringify(one.findings) !== JSON.stringify(expected.findings)) return one
+      if (await isOwnedElsewhere($, target.root, target.branch)) return one
+      await update($, runAtom, current => {
+        installed = prior ? continues(current ?? null, prior) : current?.status !== 'running'
+        return installed ? run : current ?? null
+      })
+      return installed && one.postStatus !== undefined ? { ...one, postStatus: undefined } : one
     })
-    return installed && one.postStatus !== undefined ? { ...one, postStatus: undefined } : one
-  })
+  } finally {
+    release?.()
+  }
   if (!installed && prior && continues(await getRun($), prior)) await pauseResume($, key, 'the selected lifecycle changed')
   return installed && await isRunning($, run.id)
 }
@@ -3650,7 +3656,7 @@ export function answerRun(rec: LifecycleRecord, ids: readonly string[], now: num
 }
 
 async function continueRound($: Engine, run: Run, head: string): Promise<void> {
-  if (!run.resumeTarget) return advance($, run.root, run.branch, false, 0, undefined, run.lease)
+  if (!run.resumeTarget) return advance($, run.root, run.branch, false, 0, run.lifecycle === 'post' ? run : undefined, run.lease)
   const target = { ...run.resumeTarget, head }
   if (!(await boundary($, { ...run, headSha: head, resumeTarget: target }))) return
   await advance($, run.root, run.branch, target, 0, run)

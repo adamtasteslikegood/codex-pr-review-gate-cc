@@ -1693,6 +1693,25 @@ test('waive post does not deadlock a second command while logging the first chan
   expect((await recordOf(w)).waivers.map(one => one.reason)).toEqual(['first'])
 })
 
+test('waive post prevents a delayed round continuation from restarting the same run', async ($, on) => {
+  const w = world(on)
+  await toTriage($, w)
+  w.git.head = 'e'.repeat(40)
+  w.gh.prHead = w.git.head
+  await done($, triaged('r2-triage', [{ id: 'G2-1', action: 'fixed', severity: 'P1', isSecurity: true, replyId: '991' }]))
+  expect(w.run?.phase).toBe('verify')
+  let reply = ''
+  w.git.onRoster = async () => {
+    if ((await recordOf(w)).rounds.length < 2) return
+    w.git.onRoster = undefined
+    reply = String((await say($, 'waive post reviewed by hand')).text)
+  }
+  await done($, accept('r2-verify', w))
+  expect(reply).toContain('waived post-PR review')
+  expect(w.run?.status).toBe('waived')
+  expect(w.run?.round).toBe(2)
+})
+
 test('waive post refuses a hold still in live triage without ending the review or prompting the agent', async ($, on) => {
   const w = world(on)
   await toTriage($, w)
