@@ -39,9 +39,10 @@ object keeps only its SHA-256 and never returns it.
 | `read` | `read` | `{ rev, record, lease, lastWrite, log, logDropped, logSeq }`. `logSince` (a `seq`) returns only newer log lines. |
 | `archives`, `filing` | `read` | The kept archives; one filing. |
 | `commit` | `operate` | Writes the record if `rev` is current (else 409 with the current record) and no lease is live that the caller doesn't hold (else 423). `archive: { at, record }` keeps the record the caller archived. `isFresh` starts a new lifecycle over a tombstone. A branch key whose record now carries `pr` moves to the PR key inside the commit (R103). A tombstone answers 410. |
-| `claim` | `operate` | Takes the lease if none is live. A new holder gets a higher public fence `token`. A live lease held by another is 423. |
+| `claim` | `operate` | Takes the lease if none is live. A new lease gets a higher `token` within the object and a random `leaseId`. The reply includes `acquired: true` for a new lease, `false` for a renewal. A live lease held by another is 423. |
 | `take` | `operate` | Takes a live lease from another session of the same principal at once, with a new `token` (R105); a lapsed or empty lease is simply taken. Another principal's live lease answers 423. |
-| `beat`, `release` | `operate` | Renew or drop your own lease. A lease you no longer hold answers 409. A lapsed lease is lost even to its holder. |
+| `beat` | `operate` | Renew your own live lease. A lease you no longer hold answers 409. |
+| `releaseIf { holder, token, leaseId, secret }` | `operate` | Drop only this live lease (R119). The object checks the caller's principal and secret, holder, positive integer token and lease ID in the step that clears it. A missing ID or missing or malformed token is 400. A lost, lapsed, mismatched or already released lease is 409; a moved branch is 410. |
 | `moveTo`, `moveDone` | `operate` | Branch keys only (404 on a PR key). `moveTo` answers 200 and freezes the branch key with a tombstone that keeps the record; every record and lease op after it answers 410 (apart from a fresh start). `moveDone` drops the copy once the PR key has it. |
 | `log` | `operate` | Appends `{ seq, at, kind, text, principal, holder }`, with no lease needed. `text` is cut to 300 characters. The log holds 1000 lines (`RELAY_LOG_CAP`), and `logDropped` counts the lines pushed out (R106). |
 | `snapshot` | `operate` | Appends a record to the archives, with a `reason` of `fallback`, `migration` or `move`. It does not change `rev`. The archives keep at most 1 MiB, dropping the oldest. |
@@ -52,6 +53,20 @@ object keeps only its SHA-256 and never returns it.
 A `commit` or `snapshot` body over 512 KiB answers 413 and changes nothing. The plugin then keeps that lifecycle in its local store.
 
 Every write, a heartbeat included, records its principal.
+
+### Lifecycle release rollout
+
+Upgrade the relay first, then the plugins. No storage migration is needed. The old relay ignores extra fields on `release`, so
+adding a token to that op would not fence it. The new relay rejects `release` and the old relay rejects `releaseIf` (400 unknown
+op). Either mixed pair must let the lease expire, normally within 120 s of the last beat. Two old versions together remain unsafe:
+avoid rolling the relay back while old clients or their queued releases can still reach it.
+
+The new plugin discards old unqualified releases. After an uncertain answer it retries only `releaseIf` for the original relay,
+object, holder, token and lease ID, within the retained lease window. No retry substitutes a fresh token or falls back to `release`.
+Renewals and beats preserve the lease ID. A `take` or fresh claim gets a new ID, so retirement and recreation cannot make an old
+release match a reused token. Existing leases without an ID can still be renewed but cannot be released by cleanup; let them expire.
+A move releases a temporary claim only on an explicit `acquired: true`, never on renewal or an unknown disposition.
+The work board's `release` below is a separate protocol and is unchanged.
 
 ## Work claims
 

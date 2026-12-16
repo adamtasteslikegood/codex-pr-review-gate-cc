@@ -13,7 +13,7 @@ export const bodyText = (init: HttpInit | undefined): string | undefined => (typ
 
 type Principal = { id: string; isService: boolean }
 type Preset = 'read' | 'operate'
-type Lease = { holder: string; principal: string; token: number; until: number; verifier: string }
+type Lease = { holder: string; principal: string; token: number; leaseId?: string; until: number; verifier: string }
 type Filing = { state: 'claimed' | 'done'; actor: string; at: number; verifier: string; result?: unknown; adoptedBy?: string }
 type Tombstone = { movedTo: number; lifecycleId: string; record?: unknown }
 type LogLine = { seq: number; at: number; kind: string; text: string; principal: string; holder: string }
@@ -94,7 +94,7 @@ const trimmed = <T>(archives: T[]): T[] => {
 }
 const WRITE_CAP = 100
 const MIN_SECRET = 32
-const FROZEN_OPS = new Set(['commit', 'claim', 'beat', 'take', 'release', 'moveTo'])
+const FROZEN_OPS = new Set(['commit', 'claim', 'beat', 'take', 'releaseIf', 'moveTo'])
 type Need = 'read' | 'operate' | 'admin'
 const NEEDS: Record<string, Need> = {
   read: 'read',
@@ -106,7 +106,7 @@ const NEEDS: Record<string, Need> = {
   log: 'operate',
   snapshot: 'operate',
   beat: 'operate',
-  release: 'operate',
+  releaseIf: 'operate',
   moveTo: 'operate',
   moveDone: 'operate',
   fileClaim: 'operate',
@@ -321,9 +321,10 @@ export function fakeRelay(on: On, opts: FakeRelayOptions = {}): FakeRelay {
         if (isLive(s.lease) && (s.lease.holder !== holder || !isMine(s.lease))) return json(423, { error: 'the lease is held', lease: shown(s.lease) })
         const isRenewal = isLive(s.lease)
         const token = isRenewal ? s.lease!.token : s.fence + 1
-        const lease: Lease = { holder, principal: who.id, token, until: now + leaseMs, verifier: proof }
+        const leaseId = isRenewal ? s.lease!.leaseId : crypto.randomUUID()
+        const lease: Lease = { holder, principal: who.id, token, leaseId, until: now + leaseMs, verifier: proof }
         save({ ...s, lease, fence: Math.max(s.fence, token) }, isRenewal ? 'claim (renewed)' : s.lease === null ? 'claim' : `claim (took over from ${s.lease.holder})`)
-        return json(200, { lease: shown(lease) })
+        return json(200, { lease: shown(lease), acquired: !isRenewal })
       }
       case 'take': {
         const holder = String(body.holder ?? '')
@@ -331,7 +332,7 @@ export function fakeRelay(on: On, opts: FakeRelayOptions = {}): FakeRelay {
         if (proof === undefined) return json(400, { error: `take needs a secret of at least ${MIN_SECRET} characters` })
         if (isLive(s.lease) && s.lease.principal !== who.id) return json(423, { error: 'the lease is held by another principal', lease: shown(s.lease) })
         const token = s.fence + 1
-        const lease: Lease = { holder, principal: who.id, token, until: now + leaseMs, verifier: proof }
+        const lease: Lease = { holder, principal: who.id, token, leaseId: crypto.randomUUID(), until: now + leaseMs, verifier: proof }
         save({ ...s, lease, fence: token }, isLive(s.lease) ? `take from ${s.lease.holder}` : 'take')
         return json(200, { lease: shown(lease) })
       }
@@ -360,8 +361,14 @@ export function fakeRelay(on: On, opts: FakeRelayOptions = {}): FakeRelay {
         save({ ...s, lease }, 'beat')
         return json(200, { lease: shown(lease) })
       }
-      case 'release': {
-        if (!isLive(s.lease) || !isMine(s.lease)) return json(409, { error: 'the lease is lost', lease: shown(s.lease) })
+      case 'releaseIf': {
+        if (typeof body.holder !== 'string' || typeof body.leaseId !== 'string' || !body.leaseId ||
+          typeof body.token !== 'number' || !Number.isSafeInteger(body.token) || body.token < 1) {
+          return json(400, { error: 'releaseIf needs a holder, leaseId and positive token' })
+        }
+        if (!isLive(s.lease) || !isMine(s.lease) || s.lease.holder !== body.holder || s.lease.token !== body.token || s.lease.leaseId !== body.leaseId) {
+          return json(409, { error: 'the lease is lost', lease: shown(s.lease) })
+        }
         save({ ...s, lease: null }, 'release')
         return json(200, {})
       }

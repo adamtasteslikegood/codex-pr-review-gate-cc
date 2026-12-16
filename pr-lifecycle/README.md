@@ -430,7 +430,9 @@ ledger. It is opt-in per repo and **off unless the base's `.github/pr-gate.json`
   lease over (R105), except for explicit PR resume (R117) and typed `waive post` (R118); a headless one, or another principal,
   waits for a lapse. A service token is one principal, so every machine that
   shares it can take over from the others. A session that loses the lease starts nothing and stands down. A plain
-  stale-revision conflict keeps the run, and the next tick recovers from the relay's record.
+  stale-revision conflict keeps the run, and the next tick recovers from the relay's record. Cleanup keeps the original object,
+  holder, token and lease ID, even when a prompt or retry waits (R119). It never releases a newer lease. With an older relay or plugin,
+  allow up to 120 s after the last heartbeat for expiry; see the [relay rollout order](../pr-lifecycle-relay/README.md#lifecycle-release-rollout).
 - **Fallback.** A call that fails (network error, 5xx, no answer within 5 s, or a body that isn't JSON) puts the lifecycle back on the
   local record for that step, and the round goes on. On recovery the relay's record wins, and the local one is kept as a snapshot. A
   refused credential (401, 403), a redirect (3xx) or an HTML page (Access's login) stands the session down instead of continuing locally.
@@ -727,7 +729,8 @@ fresh start must not repeat: feedback already answered is not answered again.
 or discarded that answer, wait and retry. If a finding still in triage needs a named waiver, wait for
 triage to record its ID first. The command covers the head GitHub reports even when the record is behind (R80).
 On a shared review, run the command in a checkout with the PR's mirror. It claims the lease without
-taking it from another session, even your own.
+taking it from another session, even your own. When no shared PR record or lease exists, a branch-only
+waiver keeps the PR number observed at issuance (R120), without moving the record.
 If another session holds it or ownership cannot be confirmed, wait for release or expiry and reconnect
 if needed, then retry. A refusal after a claim leaves the lease to expire rather than risking a newer lease.
 If the relay does not confirm the waiver write, the command reports it as pending and pauses the review

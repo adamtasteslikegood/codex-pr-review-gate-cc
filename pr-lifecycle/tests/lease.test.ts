@@ -4,7 +4,7 @@ import type { HttpInit, HttpResponse } from 'claude-code'
 
 import { newRecord } from '../hooks/lifecycle'
 import { isKeptBy, isOwnedElsewhere, isStoodDownBy, setSession } from '../hooks/round'
-import { beatLease, claimLease, forgetLeases, forgetOptIns, ledgerCall, readLease, recordKey, saveRecord, StaleRecord, updateRecord } from '../hooks/store'
+import { beatLease, claimLease, forgetLeases, forgetOptIns, ledgerCall, readLease, recordKey, releaseLease, saveRecord, StaleRecord, updateRecord } from '../hooks/store'
 import type { LifecycleRecord } from '../types'
 import { PRINCIPALS } from './contract'
 import { bodyText, fakeRelay, HEADERS_OF } from './relay-fake'
@@ -390,7 +390,7 @@ test('waive post cannot create a branch waiver beside a busy shared PR with no l
   fake.index.clear()
   const post = await say($, 'waive post reviewed by hand')
   expect(post.text).toContain('No post waiver was recorded.')
-  expect(seen.filter(one => ['claim', 'take', 'commit', 'release'].includes(one.op))).toEqual([])
+  expect(seen.filter(one => ['claim', 'take', 'commit', 'release', 'releaseIf'].includes(one.op))).toEqual([])
   expect(w.stored(KEY)).toBeUndefined()
   expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe('session-2')
 })
@@ -410,7 +410,7 @@ test('waive post waits for the shared driver even when it changes after prefligh
   const post = await say($, 'waive post reviewed by hand')
   expect(taken).toBe(200)
   expect(post.text).toContain('retry')
-  expect(seen.slice(from).filter(one => ['claim', 'take', 'commit', 'release'].includes(one.op)).map(one => `${one.op} ${one.status}`)).toEqual(['claim 423'])
+  expect(seen.slice(from).filter(one => ['claim', 'take', 'commit', 'release', 'releaseIf'].includes(one.op)).map(one => `${one.op} ${one.status}`)).toEqual(['claim 423'])
   expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe('session-2')
   expect((w.stored(KEY) as LifecycleRecord).waivers).toEqual([])
   expect(w.run?.status).toBe('running')
@@ -435,7 +435,7 @@ test('waive post leaves a renewed shared lease intact on late refusal (R118)', {
   const post = await say($, 'waive post reviewed by hand')
   expect(saved).toBe(200)
   expect(post.text).toContain('No post waiver was recorded.')
-  expect(seen.slice(from).filter(one => ['claim', 'take', 'commit', 'release'].includes(one.op)).map(one => one.op)).toEqual(['claim'])
+  expect(seen.slice(from).filter(one => ['claim', 'take', 'commit', 'release', 'releaseIf'].includes(one.op)).map(one => one.op)).toEqual(['claim'])
   expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe(token)
   expect((w.stored(KEY) as LifecycleRecord).waivers).toEqual([])
 })
@@ -502,7 +502,92 @@ for (const reached of [false, true]) {
     expect((fake.objects.get(PR_OBJECT)?.record as LifecycleRecord).waivers).toHaveLength(reached ? 1 : 0)
     await w.clock.advance(30_000)
     expect(w.prompts).toHaveLength(prompts)
-    expect(seen.slice(from).some(one => one.op === 'release')).toBe(false)
+    expect(seen.slice(from).some(one => one.op === 'release' || one.op === 'releaseIf')).toBe(false)
+  })
+}
+
+for (const delivered of [false, true]) {
+  test(`waive post needs exact confirmation at enforced merge after a lost response (delivered: ${delivered})`, {
+    options: { enforce: true, enforceMerge: true, bases: 'dev' }, timeoutMs: 15_000,
+  }, async ($, on) => {
+    const { w, fake, seen } = relayed(on)
+    w.gh.mergeAnswer = 'fail'
+    await $.tool.call(createPr)
+    await done($, turn(review('r1-review', 'PASS')))
+    await $.tool.call(createPr)
+    await w.clock.advance(1000)
+    expect((await $.tool.call(merge)).deny).toContain('is held')
+    const calls = w.opened.length
+    const prompts = w.prompts.length
+    const send = fake.fetch
+    fake.fetch = async (url, init) => {
+      const body = JSON.parse(bodyText(init) ?? '{}') as { op?: string }
+      if (body.op !== 'commit') return send(url, init)
+      if (delivered) await send(url, init)
+      throw new Error('lost response')
+    }
+    expect((await say($, 'waive post reviewed by hand')).text).toContain('pending relay confirmation')
+    fake.fetch = send
+    await w.clock.advance(1000)
+    expect(w.prompts).toHaveLength(prompts)
+    const pending = w.stored(KEY) as LifecycleRecord
+    expect(pending).toMatchObject({ phase: 'post', pr: 1, base: 'dev', head: w.gh.prHead, findings: [], waivers: [{ scope: 'post', prAtIssue: 1 }] })
+    const remote = fake.objects.get(PR_OBJECT)
+    expect((remote?.record as LifecycleRecord).waivers).toHaveLength(delivered ? 1 : 0)
+    const before = seen.length
+    fake.down = true
+    expect((await $.tool.call(merge)).deny).toContain('confirm')
+    fake.down = false
+    if (!delivered) {
+      for (const waivers of [[], pending.waivers, [], pending.waivers]) {
+        w.store.set(KEY, { ...pending, waivers })
+        expect((await $.tool.call(merge)).deny).toBeDefined()
+      }
+    }
+    expect(w.opened).toHaveLength(calls)
+    expect(w.stored(`${KEY}:relay-pending`)).toBe(true)
+    expect(fake.objects.get(PR_OBJECT)?.rev).toBe(remote?.rev)
+    expect(seen.slice(before).every(one => one.op === 'read')).toBe(true)
+    if (!delivered) await updateRecord(engineOf(w, fake, w.store, 'session-1'), '/repo', 'feat/x', one => one)
+    const confirm = seen.length
+    expect((await $.tool.call(merge)).deny).toBeUndefined()
+    expect(opsOf(seen.slice(confirm))).toEqual(['read#'])
+    expect(w.stored(`${KEY}:relay-pending`)).toBe(delivered ? true : undefined)
+    expect(w.opened.slice(calls)).toEqual([merge.command])
+    w.gh.pr = 2
+    expect((await $.tool.call({ tool: 'Bash', command: 'gh pr merge 2' })).deny).toContain('confirm')
+    expect(w.opened.slice(calls)).toEqual([merge.command])
+  })
+}
+
+for (const replaced of [false, true]) {
+  test(`waive post finishes with its own confirmed claim, not the run or cache (replacement: ${replaced})`, async ($, on) => {
+    const { w, fake, seen, after } = relayed(on)
+    await $.tool.call(createPr)
+    await done($, turn(review('r1-review', 'PASS')))
+    await $.tool.call(createPr)
+    const original = fake.objects.get(PR_OBJECT)?.lease?.token
+    expect(await breakLease(fake, PR_PATH)).toBe(200)
+    const engine = engineOf(w, fake, w.store, 'session-1')
+    const from = seen.length
+    let claimed: number | undefined
+    after.fn = async one => {
+      if (one.op === 'claim') claimed = fake.objects.get(PR_OBJECT)?.lease?.token
+      if (one.op === 'commit' && replaced && claimed !== undefined) {
+        after.fn = undefined
+        await claimLease(engine, '/repo', 'feat/x', true)
+      }
+    }
+    expect((await say($, 'waive post reviewed by hand')).text).toContain('waived post-PR review')
+    expect(claimed).toBeGreaterThan(original ?? Infinity)
+    expect(w.run?.status).toBe('waived')
+    if (replaced) {
+      expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBeGreaterThan(claimed ?? Infinity)
+      expect(seen.slice(from).some(one => one.op === 'releaseIf' && one.status === 200)).toBe(false)
+    } else {
+      expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
+      expect(seen.slice(from).filter(one => one.op === 'releaseIf').map(one => one.status)).toEqual([200])
+    }
   })
 }
 
@@ -603,6 +688,653 @@ const seed = (): LifecycleRecord =>
 const grant = (reason: string) => async (rec: LifecycleRecord): Promise<LifecycleRecord> =>
   ({ ...rec, grants: [...rec.grants, { n: 1, reason, head: rec.head, at: 1 }] })
 
+const merge = { tool: 'Bash' as const, command: 'gh pr merge 1 --merge' }
+const legacy = { scope: 'post' as const, head: 'a'.repeat(40), reason: 'reviewed separately', by: 'composer', at: 42 }
+const post = { ...legacy, prAtIssue: 1 }
+const security: LifecycleRecord['findings'] = [
+  { ...P1, severity: 'P1', id: 'R1-1', round: 1, source: 'codex-review', reviewer: 'codex', isSecurity: true, headSeen: post.head, status: 'open', history: [] },
+]
+
+async function mergeWorld(on: Parameters<typeof world>[0], changes: Partial<LifecycleRecord> = {}, shared = true) {
+  const setup = relayed(on, shared)
+  const { w, fake } = setup
+  w.gh.hasPr = true
+  w.gh.mergeAnswer = 'fail'
+  const engine = engineOf(w, fake, w.store, 'session-1')
+  await saveRecord(engine, { ...seed(), slug: SLUG, pr: 1, phase: 'post', ...changes })
+  const mirror = () => w.store.get(KEY) as LifecycleRecord
+  return { ...setup, engine, mirror }
+}
+
+async function lostPost(on: Parameters<typeof world>[0], delivered: boolean, changes: Partial<LifecycleRecord> = {}) {
+  const setup = await mergeWorld(on, changes)
+  const { fake, engine } = setup
+  const send = fake.fetch
+  fake.fetch = async (url, init) => {
+    if ((JSON.parse(bodyText(init) ?? '{}') as { op?: string }).op !== 'commit') return send(url, init)
+    if (delivered) await send(url, init)
+    throw new Error('lost commit response')
+  }
+  await updateRecord(engine, '/repo', 'feat/x', rec => ({ ...rec, waivers: [...rec.waivers, post] }))
+  fake.fetch = send
+  return setup
+}
+
+test('R120: a post waiver dropped before delivery never releases an enforced merge, with only the pending waiver list varied', async ($, on) => {
+  const { w, fake, mirror } = await lostPost(on, false)
+  const pending = mirror()
+  expect(pending).toMatchObject({ phase: 'post', pr: 1, base: 'dev', head: post.head, findings: [], waivers: [post] })
+  expect(fake.objects.get(PR_OBJECT)).toMatchObject({ rev: pending.relayRev, record: { waivers: [] } })
+  const denied: boolean[] = []
+  for (const waivers of [[], [post], [], [post]]) {
+    w.store.set(KEY, { ...pending, waivers })
+    expect(w.store.get(`${KEY}:relay-pending`)).toBe(true)
+    denied.push((await $.tool.call(merge)).deny !== undefined)
+  }
+  expect(denied).toEqual([true, true, true, true])
+  expect(w.opened).toEqual([])
+  expect(fake.objects.get(PR_OBJECT)).toMatchObject({ rev: pending.relayRev, record: { waivers: [] } })
+})
+
+test('R120: recovery of a dropped post by a normal transaction releases the merge, never by the guard writing it', async ($, on) => {
+  const { w, fake, engine, seen } = await lostPost(on, false)
+  const before = seen.length
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  expect(opsOf(seen.slice(before))).toEqual(['read#'])
+  await updateRecord(engine, '/repo', 'feat/x', rec => rec)
+  expect(fake.objects.get(PR_OBJECT)).toMatchObject({ record: { waivers: [post] } })
+  expect(w.store.get(`${KEY}:relay-pending`)).toBeUndefined()
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command])
+})
+
+test('R120: a lost ACK holds offline and with a refused credential, then the exact relay waiver releases without clearing pending', async ($, on) => {
+  const { w, fake, env, mirror } = await lostPost(on, true, { head: 'b'.repeat(40) })
+  expect(fake.objects.get(PR_OBJECT)).toMatchObject({ rev: 2, record: { waivers: [post] } })
+  expect(mirror().relayRev).toBe(1)
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = false
+  env.PR_GATE_RELAY_TOKEN = 'refused'
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  env.PR_GATE_RELAY_TOKEN = 'adam-token'
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command])
+  expect(w.store.get(`${KEY}:relay-pending`)).toBe(true)
+  expect(mirror().relayRev).toBe(1)
+})
+
+test('R120: a later revision alone, a replacement lifecycle or a different waiver cannot confirm this pending post', async ($, on) => {
+  const { w, fake } = await lostPost(on, false)
+  const remote = fake.objects.get(PR_OBJECT)
+  if (!remote) throw new Error('missing PR object')
+  const original = remote.record as LifecycleRecord
+  const changes: Partial<LifecycleRecord>[] = [
+    { waivers: [] }, { lifecycleId: 'replacement' }, { phase: 'archived' }, { slug: 'other/repo' }, { pr: 2 }, { branch: 'feat/y' }, { base: 'main' },
+    { findings: security },
+    { waivers: [{ ...post, head: 'b'.repeat(40) }] }, { waivers: [{ ...post, scope: 'pre' }] },
+    { waivers: [{ ...post, reason: 'another reason' }] }, { waivers: [{ ...post, at: 41 }] }, { waivers: [{ ...post, by: 'someone else' }] },
+  ]
+  for (const change of changes) {
+    const record = { ...original, waivers: [post], ...change }
+    expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: fake.objects.get(PR_OBJECT)?.rev, record })).toBe(200)
+    expect((await $.tool.call(merge)).deny).toContain('confirm')
+  }
+  expect(w.opened).toEqual([])
+})
+
+test('R120: a relay answer in flight when the mirror is replaced cannot authorize the old lifecycle', async ($, on) => {
+  const { w, after, mirror } = await lostPost(on, true)
+  after.fn = async one => {
+    if (one.op === 'read') w.store.set(KEY, { ...mirror(), lifecycleId: 'replacement' })
+  }
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  expect(w.opened).toEqual([])
+})
+
+test('R120: confirmation reads the relay after entering the local decision lock, not before waiting on it', async ($, on) => {
+  const { w, fake } = await lostPost(on, true)
+  const remote = fake.objects.get(PR_OBJECT)?.record as LifecycleRecord
+  w.gh.onChecks = () => {
+    w.beforeRead = async key => {
+      if (key !== KEY) return
+      w.beforeRead = undefined
+      expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 2, record: { ...remote, findings: security } })).toBe(200)
+    }
+  }
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  expect(w.opened).toEqual([])
+})
+
+test('R120: an Access refusal suspends even a prior receipt until a fresh relay confirmation', async ($, on) => {
+  const { w, fake, env } = await mergeWorld(on, { waivers: [post] })
+  env.PR_GATE_RELAY_TOKEN = 'refused'
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  env.PR_GATE_RELAY_TOKEN = 'adam-token'
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = false
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command, merge.command])
+})
+
+test('R120: a newer unwaived review hold supersedes local readiness, but an independently ready head still passes', async ($, on) => {
+  const { w, fake } = await lostPost(on, false, { phase: 'ready' })
+  const remote = fake.objects.get(PR_OBJECT)?.record as LifecycleRecord
+  const findings = security.map(one => ({ ...one, isSecurity: false }))
+  expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 1, record: { ...remote, findings } })).toBe(200)
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = false
+  expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 2, record: remote })).toBe(200)
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command])
+})
+
+test('R120: a superseded receipt cannot return offline after a different pending waiver was checked', async ($, on) => {
+  const { w, engine, fake, mirror } = await mergeWorld(on, { waivers: [post] })
+  const remote = fake.objects.get(PR_OBJECT)?.record as LifecycleRecord
+  fake.down = true
+  await updateRecord(engine, '/repo', 'feat/x', rec => ({ ...rec, waivers: [{ ...post, reason: 'second' }] }))
+  fake.down = false
+  expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 1, record: { ...remote, waivers: [] } })).toBe(200)
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = true
+  w.store.set(KEY, { ...mirror(), waivers: [post] })
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  expect(w.opened).toEqual([])
+})
+
+test('R120: an unrelated log entry during confirmation does not revoke the exact post waiver', async ($, on) => {
+  const { w, after, mirror } = await lostPost(on, true)
+  after.fn = async one => {
+    if (one.op === 'read') w.store.set(KEY, { ...mirror(), log: [{ at: 43, kind: 'session', text: 'another session started' }] })
+  }
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command])
+})
+
+test('R120: a shared post cannot cross PRs, borrow an older revision, or use a relay from another origin', async ($, on) => {
+  const { w, mirror } = await lostPost(on, true)
+  const pending = mirror()
+  w.gh.pr = 2
+  expect((await $.tool.call({ tool: 'Bash', command: 'gh pr merge 2' })).deny).toContain('confirm')
+  w.gh.pr = 1
+  w.store.set(KEY, { ...pending, relayRev: 3 })
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  w.store.set(KEY, pending)
+  w.git.origin = 'https://github.com/other/repo.git'
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  expect(w.opened).toEqual([])
+})
+
+test('R120: a waiver-only shared record remembers the PR observed at issuance without migrating the branch', async ($, on) => {
+  const { w, fake } = relayed(on)
+  w.gh.hasPr = true
+  w.gh.mergeAnswer = 'fail'
+  await say($, 'waive post already reviewed')
+  expect(w.store.get(KEY)).toMatchObject({ relayKey: '@feat/x' })
+  expect(fake.objects.has(PR_OBJECT)).toBe(false)
+  expect(fake.objects.get(OBJECT)?.record).toMatchObject({ waivers: [{ scope: 'post', prAtIssue: 1 }] })
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  w.gh.pr = 2
+  expect((await $.tool.call({ tool: 'Bash', command: 'gh pr merge 2' })).deny).toContain('confirm')
+  fake.down = true
+  expect((await $.tool.call({ tool: 'Bash', command: 'gh pr merge 2' })).deny).toContain('confirm')
+  w.gh.pr = 1
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command, merge.command])
+})
+
+test('R120: a pending change to the PR at issuance cannot borrow the original branch receipt or relay waiver', async ($, on) => {
+  const { w, fake } = relayed(on)
+  w.gh.hasPr = true
+  w.gh.mergeAnswer = 'fail'
+  await say($, 'waive post already reviewed')
+  const record = w.store.get(KEY) as LifecycleRecord
+  w.store.set(KEY, { ...record, waivers: record.waivers.map(one => ({ ...one, prAtIssue: 2 })) })
+  w.store.set(`${KEY}:relay-pending`, true)
+  w.gh.pr = 2
+  const target = { tool: 'Bash' as const, command: 'gh pr merge 2' }
+  expect((await $.tool.call(target)).deny).toContain('confirm')
+  fake.down = true
+  expect((await $.tool.call(target)).deny).toContain('confirm')
+  expect(w.opened).toEqual([])
+})
+
+test('R120: a post issued before a PR exists keeps its head coverage without inferring the PR at merge', async ($, on) => {
+  const { w, fake } = relayed(on)
+  w.gh.mergeAnswer = 'fail'
+  await say($, 'waive post already reviewed')
+  w.gh.hasPr = true
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(fake.objects.get(OBJECT)?.record).toMatchObject({ waivers: [{ scope: 'post', prAtIssue: null }] })
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  w.gh.prHead = 'c'.repeat(40)
+  expect((await $.tool.call(merge)).deny).toBeDefined()
+  expect(w.opened).toEqual([merge.command, merge.command])
+})
+
+test('R120: an older shared branch waiver without issuance evidence is not proof that its PR was unknown', async ($, on) => {
+  const { w, fake } = await mergeWorld(on, { pr: undefined, phase: 'pre', waivers: [legacy] })
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  expect(w.opened).toEqual([])
+})
+
+test('R120: a legacy branch post cannot acquire an issuance PR through a move, online or offline, and does not block independent readiness', async ($, on) => {
+  const { w, fake, engine, mirror } = await mergeWorld(on, { pr: undefined, phase: 'pre', waivers: [legacy] })
+  await updateRecord(engine, '/repo', 'feat/x', rec => ({ ...rec, phase: 'post', pr: 1 }))
+  expect(fake.objects.get(OBJECT)?.record).toMatchObject({ movedTo: 1 })
+  expect(mirror()).toMatchObject({ phase: 'post', pr: 1, relayKey: '#1' })
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = false
+  await updateRecord(engine, '/repo', 'feat/x', rec => ({ ...rec, phase: 'ready' }))
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command])
+})
+
+test('R120: an old shared PR waiver needs reissuance even on the same PR; a fresh one works online and offline', async ($, on) => {
+  const { w, fake, mirror } = await mergeWorld(on, { waivers: [legacy] })
+  expect((await $.tool.call(merge)).deny).toContain('reissue')
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toContain('reissue')
+  fake.down = false
+  await say($, 'waive post reissued for this PR')
+  expect(mirror().waivers).toMatchObject([legacy, { scope: 'post', prAtIssue: 1 }])
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command, merge.command])
+})
+
+test('R120: a waiver already acknowledged for this lifecycle still works with an unrelated pending grant offline', async ($, on) => {
+  const { w, engine, fake, mirror } = await mergeWorld(on, { waivers: [post] })
+  fake.down = true
+  await updateRecord(engine, '/repo', 'feat/x', grant('more time'))
+  expect(w.store.get(`${KEY}:relay-pending`)).toBe(true)
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  const pending = mirror()
+  for (const change of [{ lifecycleId: 'other' }, { relayRev: 2 }, { relayKey: '@feat/x' }, { pr: 2 }, { waivers: [{ ...post, at: 43 }] }]) {
+    w.store.set(KEY, { ...pending, ...change })
+    expect((await $.tool.call(merge)).deny).toContain('confirm')
+  }
+  expect(w.opened).toEqual([merge.command])
+})
+
+test('R120: a pending post cannot set aside optional CI on the independent ready path', async ($, on) => {
+  const { w, seen, mirror } = await lostPost(on, false, { phase: 'ready' })
+  const start = seen.length
+  expect(mirror().self).toBeUndefined()
+  expect(mirror().headPlace).toBeUndefined()
+  w.gh.required = []
+  w.gh.checks = [{ name: 'optional', bucket: 'fail', state: 'FAILURE' }]
+  expect((await $.tool.call(merge)).deny).toContain('optional')
+  expect((await $.tool.call(merge)).deny).toContain('optional')
+  expect(opsOf(seen.slice(start))).toEqual(['read#', 'read#'])
+  expect(w.store.get(KEY)).toMatchObject({ relayRev: 1 })
+  expect(w.store.get(`${KEY}:relay-pending`)).toBe(true)
+  w.gh.checks = []
+  w.gh.comments = [{ id: 99, user: { login: 'me' }, body: '**P1** Missing check', commit_id: post.head, path: 'src/app.ts', line: 1 }]
+  expect((await $.tool.call(merge)).deny).toContain('arrived after')
+  w.gh.comments = []
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(opsOf(seen.slice(start))).toEqual(['read#', 'read#', 'read#', 'read#'])
+})
+
+test('R120: independent readiness for another head cannot publish the pending post while reading late feedback', async ($, on) => {
+  const { w, fake, seen } = await lostPost(on, false, { phase: 'ready', head: 'c'.repeat(40) })
+  w.gh.prHead = 'c'.repeat(40)
+  const start = seen.length
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(opsOf(seen.slice(start))).toEqual([])
+  expect(fake.objects.get(PR_OBJECT)).toMatchObject({ rev: 1, record: { waivers: [] } })
+  expect(w.store.get(`${KEY}:relay-pending`)).toBe(true)
+})
+
+test('R120: a never-written relay does not block independent readiness or credit a pending post, and cannot clear an Access refusal', async ($, on) => {
+  const { w, fake, env } = relayed(on)
+  w.gh.hasPr = true
+  w.gh.mergeAnswer = 'fail'
+  fake.down = true
+  await saveRecord(engineOf(w, fake, w.store, 'session-1'), { ...seed(), slug: SLUG, pr: 1, phase: 'ready', waivers: [post] })
+  expect(w.store.get(KEY)).toMatchObject({ relayRev: 0, relayKey: '#1' })
+  expect(w.store.get(`${KEY}:relay-pending`)).toBe(true)
+  fake.down = false
+  w.gh.required = []
+  w.gh.checks = [{ name: 'optional', bucket: 'fail', state: 'FAILURE' }]
+  expect((await $.tool.call(merge)).deny).toContain('optional')
+  expect((await $.tool.call(merge)).deny).toContain('optional')
+  w.gh.checks = []
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.store.get(KEY)).toMatchObject({ relayRev: 0 })
+  expect(fake.calls.filter(call => (call.body as { op: string }).op !== 'read')).toEqual([])
+  env.PR_GATE_RELAY_TOKEN = 'refused'
+  const refused = await $.tool.call(merge)
+  env.PR_GATE_RELAY_TOKEN = 'adam-token'
+  const retried = await $.tool.call(merge)
+  expect([refused.deny !== undefined, retried.deny !== undefined]).toEqual([true, true])
+  expect(w.opened).toEqual([merge.command])
+  expect(w.store.get(`${KEY}:relay-pending`)).toBe(true)
+})
+
+test('R120: an empty relay after a previously acknowledged ready record is a conflict', async ($, on) => {
+  const { w, fake } = await mergeWorld(on, { phase: 'ready', waivers: [post] })
+  fake.objects.delete(PR_OBJECT)
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  expect(w.opened).toEqual([])
+})
+
+test('R120: offline credit belongs only to the current pinned relay endpoint and audience, even inside the opt-in cache window', async ($, on) => {
+  const { w, engine, fake, env } = await mergeWorld(on, { waivers: [post] })
+  fake.down = true
+  await updateRecord(engine, '/repo', 'feat/x', grant('unrelated'))
+  const denied: boolean[] = []
+  for (const [url, aud, pin] of [
+    ['https://RELAY.example.org:443/', 'aud-tag', URL_],
+    ['https://other.example.org', 'aud-tag', 'https://other.example.org'],
+    [`${URL_}/other`, 'aud-tag', URL_],
+    [URL_, 'other-audience', URL_],
+    [URL_, 'aud-tag', 'https://other.example.org'],
+    [URL_, 'aud-tag', URL_],
+  ] as const) {
+    w.git.roster = JSON.stringify({ sharedStore: { url, aud } })
+    env.PR_GATE_RELAY_URL = pin
+    denied.push((await $.tool.call(merge)).deny !== undefined)
+  }
+  expect(denied).toEqual([false, true, true, true, true, false])
+  expect(w.opened).toEqual([merge.command, merge.command])
+})
+
+test('R120: a receipt from before authority binding cannot confirm a post while offline', async ($, on) => {
+  const { w, fake } = await mergeWorld(on, { waivers: [post] })
+  const key = `${KEY}:relay-post`
+  const receipt = { ...w.store.get(key) as Record<string, unknown> }
+  delete receipt.authority
+  w.store.set(key, receipt)
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = false
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command])
+})
+
+test('R120: an acknowledged post superseded on the relay during CI stays superseded on an offline retry', async ($, on) => {
+  const { w, fake, mirror, engine } = await mergeWorld(on, { waivers: [post] })
+  fake.down = true
+  await updateRecord(engine, '/repo', 'feat/x', grant('unrelated'))
+  fake.down = false
+  w.gh.onChecks = async () => {
+    w.gh.onChecks = undefined
+    expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 1, record: { ...mirror(), lifecycleId: 'replacement' } })).toBe(200)
+  }
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  expect(w.opened).toEqual([])
+  expect(mirror().grants[0]?.reason).toBe('unrelated')
+})
+
+test('R120: a ready mirror cannot override a security hold on the relay, even after a lost reply', async ($, on) => {
+  const { w, fake, env } = await lostPost(on, true, { phase: 'ready' })
+  const remote = fake.objects.get(PR_OBJECT)?.record as LifecycleRecord
+  expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 2, record: { ...remote, findings: security } })).toBe(200)
+  expect((await $.tool.call(merge)).deny).toBeDefined()
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toBeDefined()
+  delete env.PR_GATE_RELAY_URL
+  expect((await $.tool.call(merge)).deny).toBeDefined()
+  expect(w.opened).toEqual([])
+})
+
+test('R120: an acknowledged waiver with a redacted reason still matches its revision after an unrelated grant', async ($, on) => {
+  const waiver = { ...post, reason: 'reviewed R1-1 separately' }
+  const findings = security.map(one => ({ ...one, status: 'verified-fixed' as const }))
+  const { w, engine, fake } = await mergeWorld(on, { findings, waivers: [waiver] })
+  expect((fake.objects.get(PR_OBJECT)?.record as LifecycleRecord).waivers[0]?.reason).not.toBe(waiver.reason)
+  fake.down = true
+  await updateRecord(engine, '/repo', 'feat/x', grant('unrelated'))
+  fake.down = false
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command])
+})
+
+test('R120: confirming a post never releases a required check, a security hold or a different head', async ($, on) => {
+  const { w, mirror } = await lostPost(on, true)
+  w.gh.required = ['build']
+  w.gh.checks = [{ name: 'build', bucket: 'fail', state: 'FAILURE' }]
+  expect((await $.tool.call(merge)).deny).toContain('build')
+  w.gh.checks = [{ name: 'build', bucket: 'pass', state: 'SUCCESS' }]
+  w.gh.prHead = 'c'.repeat(40)
+  expect((await $.tool.call(merge)).deny).toBeDefined()
+  w.gh.prHead = post.head
+  w.store.set(KEY, { ...mirror(), findings: security })
+  expect((await $.tool.call(merge)).deny).toContain('R1-1')
+  expect(w.opened).toEqual([])
+})
+
+test('R120: a local-only post waiver still releases this head without a relay', async ($, on) => {
+  const { w, fake, mirror } = await mergeWorld(on, { waivers: [legacy] }, false)
+  expect(mirror().relayRev).toBeUndefined()
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command])
+  expect(fake.calls).toEqual([])
+})
+
+for (const timing of ['before cleanup', 'in flight', 'before replay']) {
+  test(`R119: a same-session take ${timing} keeps its lease and cached token`, async (_$, on) => {
+    const { w, fake, seen } = relayed(on)
+    const $ = engineOf(w, fake, w.store, 'session-1')
+    await saveRecord($, seed())
+    const first = await claimLease($, '/repo', 'feat/x', false)
+    if (!('mine' in first)) throw new Error('no first lease')
+    const take = () => claimLease($, '/repo', 'feat/x', true)
+    const real = fake.fetch
+    if (timing === 'before cleanup') await take()
+    if (timing === 'in flight') fake.fetch = async (url, init) => {
+      if (['release', 'releaseIf'].includes(JSON.parse(bodyText(init) ?? '{}').op)) await take()
+      return real(url, init)
+    }
+    fake.down = timing === 'before replay'
+    await releaseLease($, '/repo', 'feat/x', first.mine)
+    if (timing === 'before replay') {
+      fake.down = false
+      await take()
+      await updateRecord($, '/repo', 'feat/x', grant('retry'))
+      expect(w.store.has(`${KEY}:relay-owed`)).toBe(false)
+    }
+    expect(fake.objects.get(OBJECT)?.lease?.token).toBe(2)
+    const calls = seen.length
+    expect(await readLease($, '/repo', 'feat/x')).toMatchObject({ mine: { token: 2 } })
+    expect(seen).toHaveLength(calls)
+    expect(seen.some(one => one.op === 'release')).toBe(false)
+    if (timing !== 'before cleanup') expect(seen.some(one => one.op === 'releaseIf' && one.status === 409)).toBe(true)
+  })
+}
+
+for (const laterFirst of [false, true]) {
+  test(`R119: overlapping beats keep the later expiry on the same lease (later reply first: ${laterFirst})`, async (_$, on) => {
+    const { w, fake } = relayed(on)
+    const $ = engineOf(w, fake, w.store, 'session-1')
+    await saveRecord($, seed())
+    const first = await claimLease($, '/repo', 'feat/x', false)
+    if (!('mine' in first)) throw new Error('no first lease')
+    const real = fake.fetch
+    fake.fetch = async (url, init) => {
+      fake.fetch = real
+      const early = laterFirst ? await real(url, init) : undefined
+      if (laterFirst) await w.clock.advance(3000)
+      await beatLease($, '/repo', 'feat/x')
+      if (!laterFirst) await w.clock.advance(3000)
+      return early ?? real(url, init)
+    }
+    await beatLease($, '/repo', 'feat/x')
+    expect(fake.objects.get(OBJECT)?.lease?.until).toBe(first.mine.until + 3000)
+    await w.clock.advance(118_000)
+    await releaseLease($, '/repo', 'feat/x', first.mine)
+    expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+  })
+}
+
+for (const retry of [false, true]) {
+  test(`R119: cleanup of the same token uses its renewed expiry (retry: ${retry})`, async (_$, on) => {
+    const { w, fake } = relayed(on)
+    const $ = engineOf(w, fake, w.store, 'session-1')
+    await saveRecord($, seed())
+    const first = await claimLease($, '/repo', 'feat/x', false)
+    if (!('mine' in first)) throw new Error('no first lease')
+    await w.clock.advance(90_000)
+    expect(await beatLease($, '/repo', 'feat/x')).toMatchObject({ mine: { token: first.mine.token, until: first.mine.until + 90_000 } })
+    await w.clock.advance(31_000)
+    fake.down = retry
+    await releaseLease($, '/repo', 'feat/x', first.mine)
+    if (retry) {
+      fake.down = false
+      expect(w.store.get(`${KEY}:relay-owed`)).toMatchObject([{ until: first.mine.until + 90_000, body: { op: 'releaseIf', token: first.mine.token } }])
+      await updateRecord($, '/repo', 'feat/x', grant('retry'))
+    }
+    expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+  })
+}
+
+test('R119: a direct pre-PR run ending cannot release a replacement already taken by the same session', async ($, on) => {
+  const { w, fake } = relayed(on)
+  await $.tool.call(createPr)
+  const engine = engineOf(w, fake, w.store, w.sessionId)
+  expect(fake.objects.get(OBJECT)?.lease?.token).toBe(1)
+  await claimLease(engine, '/repo', 'feat/x', true)
+  await w.clock.advance(61_000)
+  await done($, turn(review('r1-review', 'PASS')))
+  await w.clock.advance(1000)
+  expect(w.run?.status).toBe('passed')
+  expect(fake.objects.get(OBJECT)?.lease?.token).toBe(2)
+})
+
+test('R119: a pre waiver releases its own fresh claim, not the run’s older token', async ($, on) => {
+  const { fake, w, seen } = relayed(on)
+  await $.tool.call(createPr)
+  await say($, 'waive pre maintenance')
+  await w.clock.advance(1000)
+  expect(w.run?.status).toBe('waived')
+  expect(opsOf(seen)).toContain('take@')
+  expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+})
+
+test('R119: an old live lease renewed without a lease ID cannot be released', async (_$, on) => {
+  const { w, fake, seen } = relayed(on)
+  const $ = engineOf(w, fake, w.store, 'session-1')
+  await saveRecord($, seed())
+  await claimLease($, '/repo', 'feat/x', false)
+  const old = fake.objects.get(OBJECT)!.lease!
+  delete old.leaseId
+  forgetLeases()
+  const renewed = await claimLease($, '/repo', 'feat/x', false)
+  if (!('mine' in renewed)) throw new Error('no renewal')
+  expect(renewed.mine.leaseId).toBeUndefined()
+  await releaseLease($, '/repo', 'feat/x', renewed.mine)
+  expect(seen.some(one => one.op === 'release' || one.op === 'releaseIf')).toBe(false)
+  expect(fake.objects.get(OBJECT)?.lease?.token).toBe(1)
+})
+
+test('R119: unqualified retries are discarded and an older relay never gets an unconditional fallback', async (_$, on) => {
+  const { w, fake } = relayed(on)
+  const $ = engineOf(w, fake, w.store, 'session-1')
+  await saveRecord($, seed())
+  const first = await claimLease($, '/repo', 'feat/x', false)
+  if (!('mine' in first)) throw new Error('no first lease')
+  const sent: string[] = []
+  const real = fake.fetch
+  fake.fetch = async (url, init) => {
+    const body = JSON.parse(bodyText(init) ?? '{}')
+    if (body.op === 'releaseIf' || body.op === 'release') sent.push(body.op)
+    if (body.op === 'releaseIf') return real(url, { ...init, body: JSON.stringify({ op: 'unsupported' }) })
+    return real(url, init)
+  }
+  w.store.set(`${KEY}:relay-owed`, [{ path: PATH, body: { op: 'release', secret: secretOf(w) } }])
+  await updateRecord($, '/repo', 'feat/x', grant('retry'))
+  expect(w.store.has(`${KEY}:relay-owed`)).toBe(false)
+  await releaseLease($, '/repo', 'feat/x', undefined)
+  await releaseLease($, '/repo', 'feat/x', { ...first.mine, token: 0 })
+  await releaseLease($, '/repo', 'feat/x', first.mine)
+  expect(sent).toEqual(['releaseIf'])
+  expect(fake.objects.get(OBJECT)?.lease?.token).toBe(1)
+  await w.clock.advance(121_000)
+  expect(await claimLease($, '/repo', 'feat/x', false)).toMatchObject({ mine: { token: 2 } })
+})
+
+test('R119: a queued release within its deadline cannot release the same token on a recreated PR', async (_$, on) => {
+  const { w, fake } = relayed(on)
+  const $ = engineOf(w, fake, w.store, 'session-1')
+  const rec = { ...seed(), phase: 'archived' as const, pr: 1, slug: SLUG }
+  await saveRecord($, rec)
+  await w.clock.advance(90 * 86_400_000 - 1000)
+  const first = await claimLease($, '/repo', 'feat/x', false)
+  if (!('mine' in first)) throw new Error('no first lease')
+  fake.down = true
+  await releaseLease($, '/repo', 'feat/x', first.mine)
+  fake.down = false
+  await w.clock.advance(2000)
+  fake.objects.delete(PR_OBJECT)
+  expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 0, record: rec })).toBe(200)
+  expect(await claimLease($, '/repo', 'feat/x', false)).toMatchObject({ mine: { token: first.mine.token } })
+  await updateRecord($, '/repo', 'feat/x', grant('retry'))
+  expect(w.store.has(`${KEY}:relay-owed`)).toBe(false)
+  expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe(first.mine.token)
+})
+
+test('R119: a recreated PR’s new claim supersedes a higher cached token from its retired incarnation', async (_$, on) => {
+  const { w, fake } = relayed(on)
+  const $ = engineOf(w, fake, w.store, 'session-1')
+  await saveRecord($, { ...seed(), phase: 'archived', pr: 1, slug: SLUG })
+  await claimLease($, '/repo', 'feat/x', false)
+  const earlier = await claimLease($, '/repo', 'feat/x', true)
+  if (!('mine' in earlier)) throw new Error('no earlier lease')
+  expect(earlier.mine.token).toBe(2)
+  fake.objects.delete(PR_OBJECT)
+  const current = await claimLease($, '/repo', 'feat/x', false)
+  if (!('mine' in current)) throw new Error('no current lease')
+  expect(current.mine.token).toBe(1)
+  expect(await readLease($, '/repo', 'feat/x')).toMatchObject({ mine: { token: 1 } })
+  await releaseLease($, '/repo', 'feat/x', earlier.mine)
+  expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe(1)
+  await releaseLease($, '/repo', 'feat/x', current.mine)
+  expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
+})
+
+test('R119: a lost answer cannot release a recreated object after retention resets its fence', async (_$, on) => {
+  const { w, fake } = relayed(on)
+  const $ = engineOf(w, fake, w.store, 'session-1')
+  await saveRecord($, seed())
+  const first = await claimLease($, '/repo', 'feat/x', false)
+  if (!('mine' in first)) throw new Error('no first lease')
+  const real = fake.fetch
+  fake.fetch = async (url, init) => {
+    const answer = await real(url, init)
+    if (JSON.parse(bodyText(init) ?? '{}').op === 'releaseIf') throw new Error('lost answer')
+    return answer
+  }
+  await releaseLease($, '/repo', 'feat/x', first.mine)
+  fake.fetch = real
+  expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+  expect(w.store.has(`${KEY}:relay-owed`)).toBe(true)
+  await w.clock.advance(91 * 86_400_000)
+  fake.objects.delete(OBJECT)
+  expect(await asAdam(fake, PATH, { op: 'commit', rev: 0, record: seed() })).toBe(200)
+  expect(await claimLease($, '/repo', 'feat/x', false)).toMatchObject({ mine: { token: first.mine.token } })
+  await updateRecord($, '/repo', 'feat/x', grant('retry'))
+  expect(w.store.has(`${KEY}:relay-owed`)).toBe(false)
+  expect(fake.objects.get(OBJECT)?.lease?.token).toBe(first.mine.token)
+})
+
 test('a takeover after a lapse fences out the old holder\'s commit', async (_$, on) => {
   const { w, fake } = relayed(on)
   const one = engineOf(w, fake, w.store, 'session-1')
@@ -655,7 +1387,7 @@ test('the claim the move takes on the PR\'s object is the driver\'s lease: never
   await $.tool.call(createPr)
   const moved = seen.slice(from)
   expect(opsOf(moved)).toContain('moveTo@')
-  expect(moved.filter(one => one.at === '#' && one.op === 'release')).toEqual([])
+  expect(moved.filter(one => one.at === '#' && one.op === 'releaseIf')).toEqual([])
   expect(fake.objects.get(`${SLUG}#1`)?.lease?.holder).toBe('session-1')
   // Post-PR collection: the ticker beats the PR object's lease; nothing claims it again, and every change is taken.
   const quiet = seen.length
@@ -791,7 +1523,7 @@ test('after a pre-PR pass ends, the relay holds no lease, and a headless start i
   // The run's end released its lease, and the ready prompt after it claimed none.
   const lease = fake.objects.get(OBJECT)?.lease
   expect(lease === null || lease === undefined).toBe(true)
-  const released = seen.findLastIndex(one => one.op === 'release')
+  const released = seen.findLastIndex(one => one.op === 'releaseIf')
   expect(released).toBeGreaterThan(-1)
   expect(seen.slice(released + 1).filter(one => one.op === 'claim' || one.op === 'take')).toEqual([])
   // A hook's `claude -p` child, within the 120 s a lingering lease would have held: it is not told another session runs it.
