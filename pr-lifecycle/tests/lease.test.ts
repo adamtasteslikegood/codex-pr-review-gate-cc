@@ -4,7 +4,7 @@ import type { HttpInit, HttpResponse } from 'claude-code'
 
 import { newRecord } from '../hooks/lifecycle'
 import { isKeptBy, isOwnedElsewhere, isStoodDownBy, setSession } from '../hooks/round'
-import { beatLease, claimLease, forgetLeases, forgetOptIns, ledgerCall, readLease, recordKey, saveRecord, StaleRecord, updateRecord } from '../hooks/store'
+import { beatLease, claimLease, forgetLeases, forgetOptIns, ledgerCall, readLease, recordKey, releaseLease, saveRecord, StaleRecord, updateRecord } from '../hooks/store'
 import type { LifecycleRecord } from '../types'
 import { PRINCIPALS } from './contract'
 import { bodyText, fakeRelay, HEADERS_OF } from './relay-fake'
@@ -454,6 +454,211 @@ const seed = (): LifecycleRecord =>
 const grant = (reason: string) => async (rec: LifecycleRecord): Promise<LifecycleRecord> =>
   ({ ...rec, grants: [...rec.grants, { n: 1, reason, head: rec.head, at: 1 }] })
 
+for (const timing of ['before cleanup', 'in flight', 'before replay']) {
+  test(`R119: a same-session take ${timing} keeps its lease and cached token`, async (_$, on) => {
+    const { w, fake, seen } = relayed(on)
+    const $ = engineOf(w, fake, w.store, 'session-1')
+    await saveRecord($, seed())
+    const first = await claimLease($, '/repo', 'feat/x', false)
+    if (!('mine' in first)) throw new Error('no first lease')
+    const take = () => claimLease($, '/repo', 'feat/x', true)
+    const real = fake.fetch
+    if (timing === 'before cleanup') await take()
+    if (timing === 'in flight') fake.fetch = async (url, init) => {
+      if (['release', 'releaseIf'].includes(JSON.parse(bodyText(init) ?? '{}').op)) await take()
+      return real(url, init)
+    }
+    fake.down = timing === 'before replay'
+    await releaseLease($, '/repo', 'feat/x', first.mine)
+    if (timing === 'before replay') {
+      fake.down = false
+      await take()
+      await updateRecord($, '/repo', 'feat/x', grant('retry'))
+      expect(w.store.has(`${KEY}:relay-owed`)).toBe(false)
+    }
+    expect(fake.objects.get(OBJECT)?.lease?.token).toBe(2)
+    const calls = seen.length
+    expect(await readLease($, '/repo', 'feat/x')).toMatchObject({ mine: { token: 2 } })
+    expect(seen).toHaveLength(calls)
+    expect(seen.some(one => one.op === 'release')).toBe(false)
+    if (timing !== 'before cleanup') expect(seen.some(one => one.op === 'releaseIf' && one.status === 409)).toBe(true)
+  })
+}
+
+for (const laterFirst of [false, true]) {
+  test(`R119: overlapping beats keep the later expiry on the same lease (later reply first: ${laterFirst})`, async (_$, on) => {
+    const { w, fake } = relayed(on)
+    const $ = engineOf(w, fake, w.store, 'session-1')
+    await saveRecord($, seed())
+    const first = await claimLease($, '/repo', 'feat/x', false)
+    if (!('mine' in first)) throw new Error('no first lease')
+    const real = fake.fetch
+    fake.fetch = async (url, init) => {
+      fake.fetch = real
+      const early = laterFirst ? await real(url, init) : undefined
+      if (laterFirst) await w.clock.advance(3000)
+      await beatLease($, '/repo', 'feat/x')
+      if (!laterFirst) await w.clock.advance(3000)
+      return early ?? real(url, init)
+    }
+    await beatLease($, '/repo', 'feat/x')
+    expect(fake.objects.get(OBJECT)?.lease?.until).toBe(first.mine.until + 3000)
+    await w.clock.advance(118_000)
+    await releaseLease($, '/repo', 'feat/x', first.mine)
+    expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+  })
+}
+
+for (const retry of [false, true]) {
+  test(`R119: cleanup of the same token uses its renewed expiry (retry: ${retry})`, async (_$, on) => {
+    const { w, fake } = relayed(on)
+    const $ = engineOf(w, fake, w.store, 'session-1')
+    await saveRecord($, seed())
+    const first = await claimLease($, '/repo', 'feat/x', false)
+    if (!('mine' in first)) throw new Error('no first lease')
+    await w.clock.advance(90_000)
+    expect(await beatLease($, '/repo', 'feat/x')).toMatchObject({ mine: { token: first.mine.token, until: first.mine.until + 90_000 } })
+    await w.clock.advance(31_000)
+    fake.down = retry
+    await releaseLease($, '/repo', 'feat/x', first.mine)
+    if (retry) {
+      fake.down = false
+      expect(w.store.get(`${KEY}:relay-owed`)).toMatchObject([{ until: first.mine.until + 90_000, body: { op: 'releaseIf', token: first.mine.token } }])
+      await updateRecord($, '/repo', 'feat/x', grant('retry'))
+    }
+    expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+  })
+}
+
+test('R119: a direct pre-PR run ending cannot release a replacement already taken by the same session', async ($, on) => {
+  const { w, fake } = relayed(on)
+  await $.tool.call(createPr)
+  const engine = engineOf(w, fake, w.store, w.sessionId)
+  expect(fake.objects.get(OBJECT)?.lease?.token).toBe(1)
+  await claimLease(engine, '/repo', 'feat/x', true)
+  await w.clock.advance(61_000)
+  await done($, turn(review('r1-review', 'PASS')))
+  await w.clock.advance(1000)
+  expect(w.run?.status).toBe('passed')
+  expect(fake.objects.get(OBJECT)?.lease?.token).toBe(2)
+})
+
+test('R119: a pre waiver releases its own fresh claim, not the run’s older token', async ($, on) => {
+  const { fake, w, seen } = relayed(on)
+  await $.tool.call(createPr)
+  await say($, 'waive pre maintenance')
+  await w.clock.advance(1000)
+  expect(w.run?.status).toBe('waived')
+  expect(opsOf(seen)).toContain('take@')
+  expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+})
+
+test('R119: an old live lease renewed without a lease ID cannot be released', async (_$, on) => {
+  const { w, fake, seen } = relayed(on)
+  const $ = engineOf(w, fake, w.store, 'session-1')
+  await saveRecord($, seed())
+  await claimLease($, '/repo', 'feat/x', false)
+  const old = fake.objects.get(OBJECT)!.lease!
+  delete old.leaseId
+  forgetLeases()
+  const renewed = await claimLease($, '/repo', 'feat/x', false)
+  if (!('mine' in renewed)) throw new Error('no renewal')
+  expect(renewed.mine.leaseId).toBeUndefined()
+  await releaseLease($, '/repo', 'feat/x', renewed.mine)
+  expect(seen.some(one => one.op === 'release' || one.op === 'releaseIf')).toBe(false)
+  expect(fake.objects.get(OBJECT)?.lease?.token).toBe(1)
+})
+
+test('R119: unqualified retries are discarded and an older relay never gets an unconditional fallback', async (_$, on) => {
+  const { w, fake } = relayed(on)
+  const $ = engineOf(w, fake, w.store, 'session-1')
+  await saveRecord($, seed())
+  const first = await claimLease($, '/repo', 'feat/x', false)
+  if (!('mine' in first)) throw new Error('no first lease')
+  const sent: string[] = []
+  const real = fake.fetch
+  fake.fetch = async (url, init) => {
+    const body = JSON.parse(bodyText(init) ?? '{}')
+    if (body.op === 'releaseIf' || body.op === 'release') sent.push(body.op)
+    if (body.op === 'releaseIf') return real(url, { ...init, body: JSON.stringify({ op: 'unsupported' }) })
+    return real(url, init)
+  }
+  w.store.set(`${KEY}:relay-owed`, [{ path: PATH, body: { op: 'release', secret: secretOf(w) } }])
+  await updateRecord($, '/repo', 'feat/x', grant('retry'))
+  expect(w.store.has(`${KEY}:relay-owed`)).toBe(false)
+  await releaseLease($, '/repo', 'feat/x', undefined)
+  await releaseLease($, '/repo', 'feat/x', { ...first.mine, token: 0 })
+  await releaseLease($, '/repo', 'feat/x', first.mine)
+  expect(sent).toEqual(['releaseIf'])
+  expect(fake.objects.get(OBJECT)?.lease?.token).toBe(1)
+  await w.clock.advance(121_000)
+  expect(await claimLease($, '/repo', 'feat/x', false)).toMatchObject({ mine: { token: 2 } })
+})
+
+test('R119: a queued release within its deadline cannot release the same token on a recreated PR', async (_$, on) => {
+  const { w, fake } = relayed(on)
+  const $ = engineOf(w, fake, w.store, 'session-1')
+  const rec = { ...seed(), phase: 'archived' as const, pr: 1, slug: SLUG }
+  await saveRecord($, rec)
+  await w.clock.advance(90 * 86_400_000 - 1000)
+  const first = await claimLease($, '/repo', 'feat/x', false)
+  if (!('mine' in first)) throw new Error('no first lease')
+  fake.down = true
+  await releaseLease($, '/repo', 'feat/x', first.mine)
+  fake.down = false
+  await w.clock.advance(2000)
+  fake.objects.delete(PR_OBJECT)
+  expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 0, record: rec })).toBe(200)
+  expect(await claimLease($, '/repo', 'feat/x', false)).toMatchObject({ mine: { token: first.mine.token } })
+  await updateRecord($, '/repo', 'feat/x', grant('retry'))
+  expect(w.store.has(`${KEY}:relay-owed`)).toBe(false)
+  expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe(first.mine.token)
+})
+
+test('R119: a recreated PR’s new claim supersedes a higher cached token from its retired incarnation', async (_$, on) => {
+  const { w, fake } = relayed(on)
+  const $ = engineOf(w, fake, w.store, 'session-1')
+  await saveRecord($, { ...seed(), phase: 'archived', pr: 1, slug: SLUG })
+  await claimLease($, '/repo', 'feat/x', false)
+  const earlier = await claimLease($, '/repo', 'feat/x', true)
+  if (!('mine' in earlier)) throw new Error('no earlier lease')
+  expect(earlier.mine.token).toBe(2)
+  fake.objects.delete(PR_OBJECT)
+  const current = await claimLease($, '/repo', 'feat/x', false)
+  if (!('mine' in current)) throw new Error('no current lease')
+  expect(current.mine.token).toBe(1)
+  expect(await readLease($, '/repo', 'feat/x')).toMatchObject({ mine: { token: 1 } })
+  await releaseLease($, '/repo', 'feat/x', earlier.mine)
+  expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe(1)
+  await releaseLease($, '/repo', 'feat/x', current.mine)
+  expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
+})
+
+test('R119: a lost answer cannot release a recreated object after retention resets its fence', async (_$, on) => {
+  const { w, fake } = relayed(on)
+  const $ = engineOf(w, fake, w.store, 'session-1')
+  await saveRecord($, seed())
+  const first = await claimLease($, '/repo', 'feat/x', false)
+  if (!('mine' in first)) throw new Error('no first lease')
+  const real = fake.fetch
+  fake.fetch = async (url, init) => {
+    const answer = await real(url, init)
+    if (JSON.parse(bodyText(init) ?? '{}').op === 'releaseIf') throw new Error('lost answer')
+    return answer
+  }
+  await releaseLease($, '/repo', 'feat/x', first.mine)
+  fake.fetch = real
+  expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+  expect(w.store.has(`${KEY}:relay-owed`)).toBe(true)
+  await w.clock.advance(91 * 86_400_000)
+  fake.objects.delete(OBJECT)
+  expect(await asAdam(fake, PATH, { op: 'commit', rev: 0, record: seed() })).toBe(200)
+  expect(await claimLease($, '/repo', 'feat/x', false)).toMatchObject({ mine: { token: first.mine.token } })
+  await updateRecord($, '/repo', 'feat/x', grant('retry'))
+  expect(w.store.has(`${KEY}:relay-owed`)).toBe(false)
+  expect(fake.objects.get(OBJECT)?.lease?.token).toBe(first.mine.token)
+})
+
 test('a takeover after a lapse fences out the old holder\'s commit', async (_$, on) => {
   const { w, fake } = relayed(on)
   const one = engineOf(w, fake, w.store, 'session-1')
@@ -506,7 +711,7 @@ test('the claim the move takes on the PR\'s object is the driver\'s lease: never
   await $.tool.call(createPr)
   const moved = seen.slice(from)
   expect(opsOf(moved)).toContain('moveTo@')
-  expect(moved.filter(one => one.at === '#' && one.op === 'release')).toEqual([])
+  expect(moved.filter(one => one.at === '#' && one.op === 'releaseIf')).toEqual([])
   expect(fake.objects.get(`${SLUG}#1`)?.lease?.holder).toBe('session-1')
   // Post-PR collection: the ticker beats the PR object's lease; nothing claims it again, and every change is taken.
   const quiet = seen.length
@@ -642,7 +847,7 @@ test('after a pre-PR pass ends, the relay holds no lease, and a headless start i
   // The run's end released its lease, and the ready prompt after it claimed none.
   const lease = fake.objects.get(OBJECT)?.lease
   expect(lease === null || lease === undefined).toBe(true)
-  const released = seen.findLastIndex(one => one.op === 'release')
+  const released = seen.findLastIndex(one => one.op === 'releaseIf')
   expect(released).toBeGreaterThan(-1)
   expect(seen.slice(released + 1).filter(one => one.op === 'claim' || one.op === 'take')).toEqual([])
   // A hook's `claude -p` child, within the 120 s a lingering lease would have held: it is not told another session runs it.

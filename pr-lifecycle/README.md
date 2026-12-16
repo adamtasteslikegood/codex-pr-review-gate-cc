@@ -429,7 +429,9 @@ ledger. It is opt-in per repo and **off unless the base's `.github/pr-gate.json`
 - **Lease.** One driver per PR holds a 120 s lease, beaten every 60 s. An interactive session of the same principal can take a live
   lease over (R105); a headless one, or another principal, waits for a lapse. A service token is one principal, so every machine that
   shares it can take over from the others. A session that loses the lease starts nothing and stands down. A plain
-  stale-revision conflict keeps the run, and the next tick recovers from the relay's record.
+  stale-revision conflict keeps the run, and the next tick recovers from the relay's record. Cleanup keeps the original object,
+  holder, token and lease ID, even when a prompt or retry waits (R119). It never releases a newer lease. With an older relay or plugin,
+  allow up to 120 s after the last heartbeat for expiry; see the [relay rollout order](../pr-lifecycle-relay/README.md#lifecycle-release-rollout).
 - **Fallback.** A call that fails (network error, 5xx, no answer within 5 s, or a body that isn't JSON) puts the lifecycle back on the
   local record for that step, and the round goes on. On recovery the relay's record wins, and the local one is kept as a snapshot. A
   refused credential (401, 403), a redirect (3xx) or an HTML page (Access's login) stands the session down instead of continuing locally.
