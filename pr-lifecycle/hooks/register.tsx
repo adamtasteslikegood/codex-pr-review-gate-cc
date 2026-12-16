@@ -848,9 +848,12 @@ const judgeMerge = async ($: Engine, action: PrAction): Promise<string | undefin
     const proof = await confirmMergePost($, rec, pr.number, pr.headRefOid)
     if (proof === 'confirmed') return standing === undefined ? undefined : ciHold(action, pr, standing)
     if (proof === 'conflict' || !ready) {
+      const legacy = rec.waivers.filter(one => one.scope === 'post' && one.head === pr.headRefOid).every(one => one.prAtIssue === undefined)
       return [
         `pr-gate: ${action.via} is held: the shared store could not confirm the post waiver for PR #${pr.number} at ${pr.headRefOid.slice(0, 7)}.`,
-        'Do not merge another way. Check the shared store and retry after the waiver is confirmed or the review is complete.',
+        legacy
+          ? `Do not merge another way. The old waiver lacks its original PR information. Ask the person to reissue /${COMMAND} waive post <reason> or finish the review.`
+          : 'Do not merge another way. Check the shared store and retry after the waiver is confirmed or the review is complete.',
       ].join('\n')
     }
     if (standing && standing.setAside.length > 0) {

@@ -703,7 +703,7 @@ export async function confirmMergePost($: Engine, rec: LifecycleRecord, pr: numb
   const scope = postScope(rec)
   const key = keyOf(rec)
   const posts = rec.waivers.filter(one => one.scope === 'post' && one.head === head &&
-    (one.prAtIssue === null || (one.prAtIssue ?? rec.pr) === pr)).map(postId)
+    (one.prAtIssue === null || (one.prAtIssue !== undefined && one.prAtIssue === pr))).map(postId)
   const unchanged = (latest?: LifecycleRecord) => latest && postScope(latest) === scope && keyOf(latest) === key &&
     latest.relayRev === relayRev && latest.phase === rec.phase && latest.head === rec.head &&
     JSON.stringify(latest.waivers) === JSON.stringify(rec.waivers) && JSON.stringify(latest.findings) === JSON.stringify(rec.findings)
