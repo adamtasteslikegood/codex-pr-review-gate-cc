@@ -1472,7 +1472,7 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
   const changed = `/${COMMAND}: the review changed. No post waiver was recorded. Check /${COMMAND} status and try again.`
   const postRefusal = (current: LifecycleRecord | undefined, live: Run | undefined): string | undefined => {
     if (current?.lifecycleId !== stored?.lifecycleId || current?.generation !== stored?.generation || current?.pr !== stored?.pr ||
-        current?.phase !== stored?.phase || live?.id !== expected?.id || live?.round !== expected?.round ||
+        current?.base !== stored?.base || current?.phase !== stored?.phase || live?.id !== expected?.id || live?.round !== expected?.round ||
         live?.resumeTarget?.lifecycleId !== expected?.resumeTarget?.lifecycleId) return changed
     if (live && (!current || (current.phase !== 'post' && current.phase !== 'ready') || live.base !== current.base ||
         (live.resumeTarget && !matchesResume(live.resumeTarget, current)))) return changed
@@ -1496,6 +1496,9 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
   if (refusal !== undefined) return refusal
   const pr = await openPrOf($, root, branch)
   if (pr && rec?.pr !== undefined && pr.number !== rec.pr) return changed
+  if (pr && rec && pr.baseRefName !== rec.base) {
+    return `/${COMMAND}: reviewed for ${rec.base}, but PR #${pr.number} now targets ${pr.baseRefName}. No post waiver was recorded. Check /${COMMAND} status.`
+  }
   if (pr && (rec?.relayRev === undefined || rec.pr === undefined)) {
     const relay = await relayOf($, root, pr.baseRefName)
     if (!('local' in relay)) {
