@@ -381,6 +381,292 @@ test('a stop inside the fix prompt\'s boundary: the run is read again after it, 
   expectOnlyTheStop(w, prompts)
 })
 
+test('waive post cannot create a branch waiver beside a busy shared PR with no local mirror (R118)', async ($, on) => {
+  const { w, fake, seen } = relayed(on)
+  w.gh.hasPr = true
+  const rec = newRecord({ root: '/elsewhere', branch: 'feat/x', base: 'dev', head: w.gh.prHead, tier: 'standard', tierWhy: 'x', lane: 'full', allowance: 4, at: 1 })
+  expect(await asAdam(fake, PR_PATH, { op: 'claim', holder: 'session-2', secret: SECRET_2 })).toBe(200)
+  expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 0, record: { ...rec, phase: 'post', pr: 1, slug: SLUG }, secret: SECRET_2 })).toBe(200)
+  fake.index.clear()
+  const post = await say($, 'waive post reviewed by hand')
+  expect(post.text).toContain('No post waiver was recorded.')
+  expect(seen.filter(one => ['claim', 'take', 'commit', 'release', 'releaseIf'].includes(one.op))).toEqual([])
+  expect(w.stored(KEY)).toBeUndefined()
+  expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe('session-2')
+})
+
+test('waive post waits for the shared driver even when it changes after preflight (R118)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen, after } = relayed(on)
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'PASS')))
+  await $.tool.call(createPr)
+  const from = seen.length
+  const prompts = w.prompts.length
+  let taken = 0
+  after.fn = async one => {
+    if (one.op !== 'read' || taken !== 0) return
+    taken = await asAdam(fake, PR_PATH, { op: 'take', holder: 'session-2', secret: SECRET_2 })
+  }
+  const post = await say($, 'waive post reviewed by hand')
+  expect(taken).toBe(200)
+  expect(post.text).toContain('retry')
+  expect(seen.slice(from).filter(one => ['claim', 'take', 'commit', 'release', 'releaseIf'].includes(one.op)).map(one => `${one.op} ${one.status}`)).toEqual(['claim 423'])
+  expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe('session-2')
+  expect((w.stored(KEY) as LifecycleRecord).waivers).toEqual([])
+  expect(w.run?.status).toBe('running')
+  await w.clock.advance(1000)
+  expect(w.prompts).toHaveLength(prompts)
+})
+
+test('waive post leaves a renewed shared lease intact on late refusal (R118)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen, after } = relayed(on)
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'PASS')))
+  await $.tool.call(createPr)
+  const token = fake.objects.get(PR_OBJECT)?.lease?.token
+  const from = seen.length
+  let saved = 0
+  after.fn = async one => {
+    if (one.op !== 'read' || saved !== 0) return
+    const obj = fake.objects.get(PR_OBJECT)
+    const record = { ...obj?.record as LifecycleRecord, lifecycleId: 'replaced' }
+    saved = await asAdam(fake, PR_PATH, { op: 'commit', rev: obj?.rev, record, secret: secretOf(w) })
+  }
+  const post = await say($, 'waive post reviewed by hand')
+  expect(saved).toBe(200)
+  expect(post.text).toContain('No post waiver was recorded.')
+  expect(seen.slice(from).filter(one => ['claim', 'take', 'commit', 'release', 'releaseIf'].includes(one.op)).map(one => one.op)).toEqual(['claim'])
+  expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe(token)
+  expect((w.stored(KEY) as LifecycleRecord).waivers).toEqual([])
+})
+
+test('waive post requires a confirmed shared claim and accepts a retry by the owner (R118)', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen } = relayed(on)
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'PASS')))
+  await $.tool.call(createPr)
+  const send = fake.fetch
+  fake.fetch = async (url, init) => {
+    const body = JSON.parse(bodyText(init) ?? '{}') as { op?: string }
+    if (body.op === 'claim' || body.op === 'take') throw new Error('offline')
+    return send(url, init)
+  }
+  const from = seen.length
+  expect((await say($, 'waive post reviewed by hand')).text).toContain('retry')
+  expect((w.stored(KEY) as LifecycleRecord).waivers).toEqual([])
+  expect(w.run?.status).toBe('running')
+  fake.fetch = send
+  expect((await say($, 'waive post reviewed by hand')).text).toContain('waived post-PR review')
+  expect(seen.slice(from).filter(one => ['claim', 'take'].includes(one.op)).map(one => one.op)).toEqual(['claim'])
+  expect((w.stored(KEY) as LifecycleRecord).waivers).toHaveLength(1)
+  expect(w.run?.status).toBe('waived')
+})
+
+test('waive post checks a stale mirror against the shared record before taking the lease', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen } = relayed(on)
+  await toPostOutbox($, w)
+  w.clearState()
+  w.sessionId = 'second'
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
+  const rec = w.stored(KEY) as LifecycleRecord
+  w.store.set(KEY, { ...rec, relayRev: 0, findings: [] })
+  const from = seen.length
+  expect((await say($, 'waive post reviewed by hand')).text).toContain('/pr-gate waive G2-1 <reason>')
+  expect(seen.slice(from).some(one => one.op === 'take')).toBe(false)
+  expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe('session-1')
+})
+
+for (const reached of [false, true]) {
+  test(`waive post pauses when the shared commit is unconfirmed (reached relay: ${reached})`, { timeoutMs: 15_000 }, async ($, on) => {
+    const { w, fake, seen } = relayed(on)
+    await $.tool.call(createPr)
+    await done($, turn(review('r1-review', 'PASS')))
+    await $.tool.call(createPr)
+    await w.clock.advance(1000)
+    const prompts = w.prompts.length
+    const from = seen.length
+    const send = fake.fetch
+    fake.fetch = async (url, init) => {
+      const body = JSON.parse(bodyText(init) ?? '{}') as { op?: string }
+      if (body.op !== 'commit') return send(url, init)
+      if (reached) await send(url, init)
+      throw new Error('no response')
+    }
+    const post = await say($, 'waive post reviewed by hand')
+    expect(post.text).toContain('pending relay confirmation')
+    expect(post.text).not.toContain('may merge')
+    expect(w.run?.status).toBe('stopped')
+    expect(w.run?.message).toContain('pending relay confirmation')
+    expect(w.stored(`${KEY}:relay-pending`)).toBe(true)
+    expect((w.stored(KEY) as LifecycleRecord).waivers).toHaveLength(1)
+    expect((fake.objects.get(PR_OBJECT)?.record as LifecycleRecord).waivers).toHaveLength(reached ? 1 : 0)
+    await w.clock.advance(30_000)
+    expect(w.prompts).toHaveLength(prompts)
+    expect(seen.slice(from).some(one => one.op === 'release' || one.op === 'releaseIf')).toBe(false)
+  })
+}
+
+for (const delivered of [false, true]) {
+  test(`waive post needs exact confirmation at enforced merge after a lost response (delivered: ${delivered})`, {
+    options: { enforce: true, enforceMerge: true, bases: 'dev' }, timeoutMs: 15_000,
+  }, async ($, on) => {
+    const { w, fake, seen } = relayed(on)
+    w.gh.mergeAnswer = 'fail'
+    await $.tool.call(createPr)
+    await done($, turn(review('r1-review', 'PASS')))
+    await $.tool.call(createPr)
+    await w.clock.advance(1000)
+    expect((await $.tool.call(merge)).deny).toContain('is held')
+    const calls = w.opened.length
+    const prompts = w.prompts.length
+    const send = fake.fetch
+    fake.fetch = async (url, init) => {
+      const body = JSON.parse(bodyText(init) ?? '{}') as { op?: string }
+      if (body.op !== 'commit') return send(url, init)
+      if (delivered) await send(url, init)
+      throw new Error('lost response')
+    }
+    expect((await say($, 'waive post reviewed by hand')).text).toContain('pending relay confirmation')
+    fake.fetch = send
+    await w.clock.advance(1000)
+    expect(w.prompts).toHaveLength(prompts)
+    const pending = w.stored(KEY) as LifecycleRecord
+    expect(pending).toMatchObject({ phase: 'post', pr: 1, base: 'dev', head: w.gh.prHead, findings: [], waivers: [{ scope: 'post', prAtIssue: 1 }] })
+    const remote = fake.objects.get(PR_OBJECT)
+    expect((remote?.record as LifecycleRecord).waivers).toHaveLength(delivered ? 1 : 0)
+    const before = seen.length
+    fake.down = true
+    expect((await $.tool.call(merge)).deny).toContain('confirm')
+    fake.down = false
+    if (!delivered) {
+      for (const waivers of [[], pending.waivers, [], pending.waivers]) {
+        w.store.set(KEY, { ...pending, waivers })
+        expect((await $.tool.call(merge)).deny).toBeDefined()
+      }
+    }
+    expect(w.opened).toHaveLength(calls)
+    expect(w.stored(`${KEY}:relay-pending`)).toBe(true)
+    expect(fake.objects.get(PR_OBJECT)?.rev).toBe(remote?.rev)
+    expect(seen.slice(before).every(one => one.op === 'read')).toBe(true)
+    if (!delivered) await updateRecord(engineOf(w, fake, w.store, 'session-1'), '/repo', 'feat/x', one => one)
+    const confirm = seen.length
+    expect((await $.tool.call(merge)).deny).toBeUndefined()
+    expect(opsOf(seen.slice(confirm))).toEqual(['read#'])
+    expect(w.stored(`${KEY}:relay-pending`)).toBe(delivered ? true : undefined)
+    expect(w.opened.slice(calls)).toEqual([merge.command])
+    w.gh.pr = 2
+    expect((await $.tool.call({ tool: 'Bash', command: 'gh pr merge 2' })).deny).toContain('confirm')
+    expect(w.opened.slice(calls)).toEqual([merge.command])
+  })
+}
+
+for (const replaced of [false, true]) {
+  test(`waive post finishes with its own confirmed claim, not the run or cache (replacement: ${replaced})`, async ($, on) => {
+    const { w, fake, seen, after } = relayed(on)
+    await $.tool.call(createPr)
+    await done($, turn(review('r1-review', 'PASS')))
+    await $.tool.call(createPr)
+    const original = fake.objects.get(PR_OBJECT)?.lease?.token
+    expect(await breakLease(fake, PR_PATH)).toBe(200)
+    const from = seen.length
+    let claimed: number | undefined
+    after.fn = async one => {
+      if (one.op === 'claim') claimed = fake.objects.get(PR_OBJECT)?.lease?.token
+    }
+    w.beforeRead = async key => {
+      if (!replaced || key !== KEY || !(w.stored(KEY) as LifecycleRecord).waivers.length) return
+      w.beforeRead = undefined
+      await say($, 'allow 1 replacement')
+    }
+    expect((await say($, 'waive post reviewed by hand')).text).toContain('waived post-PR review')
+    expect(claimed).toBeGreaterThan(original ?? Infinity)
+    expect(w.run?.status).toBe('waived')
+    if (replaced) {
+      expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBeGreaterThan(claimed ?? Infinity)
+      expect(seen.slice(from).some(one => one.op === 'releaseIf' && one.status === 200)).toBe(false)
+    } else {
+      expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
+      expect(seen.slice(from).filter(one => one.op === 'releaseIf').map(one => one.status)).toEqual([200])
+    }
+  })
+}
+
+test('waive post refuses a retargeted PR before claiming the shared review', async ($, on) => {
+  const { w, fake, seen } = relayed(on)
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'PASS')))
+  await $.tool.call(createPr)
+  await w.clock.advance(1000)
+  const from = seen.length
+  const prompts = w.prompts.length
+  const lease = fake.objects.get(PR_OBJECT)?.lease
+  w.gh.base = 'main'
+  const reply = await say($, 'waive post reviewed by hand')
+  expect(reply.text).toContain('reviewed for dev')
+  expect(reply.text).toContain('now targets main')
+  expect(reply.text).toContain('No post waiver was recorded.')
+  expect(seen.slice(from).filter(one => ['claim', 'take', 'commit', 'releaseIf'].includes(one.op))).toEqual([])
+  expect(fake.objects.get(PR_OBJECT)?.lease).toEqual(lease)
+  expect(w.run?.status).toBe('running')
+  expect((w.stored(KEY) as LifecycleRecord).waivers).toEqual([])
+  await w.clock.advance(1000)
+  expect(w.prompts).toHaveLength(prompts)
+})
+
+test('waive post refuses a shared preflight that loses access without saving a waiver', async ($, on) => {
+  const { w, seen, env } = await mergeWorld(on)
+  env.PR_GATE_RELAY_TOKEN = 'refused'
+  const before = seen.length
+  const reply = await say($, 'waive post already reviewed')
+  expect(reply.text).toContain('No post waiver was recorded.')
+  expect((w.stored(KEY) as LifecycleRecord).waivers).toEqual([])
+  expect(seen.slice(before).some(one => ['take', 'claim', 'commit', 'releaseIf'].includes(one.op))).toBe(false)
+})
+
+test('waive post cannot credit an archived revision for a new waiver whose write was lost', async ($, on) => {
+  const { w, fake } = relayed(on)
+  await $.tool.call(createPr)
+  await say($, 'reset')
+  const archived = w.stored(KEY) as LifecycleRecord
+  expect(archived.phase).toBe('archived')
+  expect(archived.relayRev).toBeGreaterThan(0)
+  w.gh.hasPr = true
+  const send = fake.fetch
+  fake.fetch = async (url, init) => {
+    const body = JSON.parse(bodyText(init) ?? '{}') as { op?: string }
+    if (body.op === 'commit') throw new Error('dropped')
+    return send(url, init)
+  }
+  const reply = await say($, 'waive post already reviewed')
+  expect(w.stored(`${KEY}:relay-pending`)).toBe(true)
+  expect(reply.text).toContain('pending relay confirmation')
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+})
+
+test('waive post refuses a stale shared commit without retrying or ending the review', { timeoutMs: 15_000 }, async ($, on) => {
+  const { w, fake, seen } = relayed(on)
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'PASS')))
+  await $.tool.call(createPr)
+  const send = fake.fetch
+  let committed = 0
+  fake.fetch = async (url, init) => {
+    const body = JSON.parse(bodyText(init) ?? '{}') as { op?: string }
+    if (committed === 0 && body.op === 'commit') {
+      const current = fake.objects.get(PR_OBJECT)
+      committed = await asAdam(fake, PR_PATH, { op: 'commit', rev: current?.rev, record: current?.record, secret: secretOf(w) })
+    }
+    return send(url, init)
+  }
+  const from = seen.length
+  const post = await say($, 'waive post reviewed by hand')
+  expect(committed).toBe(200)
+  expect(seen.slice(from).filter(one => one.op === 'commit').map(one => one.status)).toEqual([409])
+  expect(post.text).toContain('No post waiver was recorded.')
+  expect(w.run?.status).toBe('running')
+  expect((w.stored(KEY) as LifecycleRecord).waivers).toEqual([])
+})
+
 test('a headless second session never takes a live lease; an interactive one by the same principal does', { timeoutMs: 15_000 }, async ($, on) => {
   const { w, fake, seen } = relayed(on)
   await $.tool.call(createPr)

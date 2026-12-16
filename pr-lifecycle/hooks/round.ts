@@ -463,15 +463,19 @@ export async function claimRecord($: Engine, root: string, branch: string, selec
   return !!(await claimDriver($, root, branch, selection))
 }
 
-export async function claimDriver($: Engine, root: string, branch: string, selection?: Selection): Promise<{ lease?: LeaseIdentity } | undefined> {
+export async function claimDriver(
+  $: Engine, root: string, branch: string, request?: Selection | { postWaiver: 'local' | 'shared' },
+): Promise<{ lease?: LeaseIdentity } | undefined> {
   heldNote = undefined
+  const selection = request && 'target' in request ? request : undefined
+  const postWaiver = request && 'postWaiver' in request ? request.postWaiver : undefined
   const now = await $.clock.now()
   const id = await sessionIdOf($)
   const before = await ownerOf($, root, branch)
   if (selection && (!matchesResume(selection.target, await loadRecord($, root, branch)) || before?.sessionId !== selection.driver)) return undefined
   if (!isInteractive && isHeldByOther(before, id, now)) return undefined
-  const requireRelay = selection?.target.isShared === true
-  const lease = await setOwner($, root, branch, { sessionId: id, beatAt: now }, { isTake: isInteractive && !requireRelay, requireRelay })
+  const requireRelay = selection?.target.isShared === true || postWaiver === 'shared'
+  const lease = await setOwner($, root, branch, { sessionId: id, beatAt: now }, { isTake: isInteractive && !requireRelay && !postWaiver, requireRelay })
   if (requireRelay && ('down' in lease || 'local' in lease)) {
     heldNote = 'the relay could not confirm ownership'
     return undefined
@@ -760,18 +764,33 @@ async function isRunning($: Engine, id: string): Promise<boolean> {
   return live !== null && live.id === id && live.status === 'running'
 }
 
+let runWrites = Promise.resolve()
+
+export async function reserveRunWrite(): Promise<() => void> {
+  const prior = runWrites
+  let release!: () => void
+  runWrites = new Promise<void>(resolve => { release = resolve })
+  await prior
+  return release
+}
+
 /**
  * Applies a change to the run in flight; a run that ended or was replaced is left alone, and null comes back for it (final review
  * M2), so a caller's `after === null` also catches a run stopped or waived since it was read.
  */
-export async function patch($: Engine, id: string, change: (run: Run) => Run): Promise<Run | null> {
+export async function patch($: Engine, id: string, change: (run: Run) => Run, reserved?: () => void): Promise<Run | null> {
+  const release = reserved ?? await reserveRunWrite()
   let after: Run | null = null
-  await update($, runAtom, run => {
-    const isOurs = run !== null && run !== undefined && run.id === id && run.status === 'running'
-    after = isOurs ? change(run) : null
-    return isOurs ? after : (run ?? null)
-  })
-  return after
+  try {
+    await update($, runAtom, run => {
+      const isOurs = run !== null && run !== undefined && run.id === id && run.status === 'running'
+      after = isOurs ? change(run) : null
+      return isOurs ? after : (run ?? null)
+    })
+    return after
+  } finally {
+    release()
+  }
 }
 
 /** Sets the closing "open PR" step of the run shown, running or not. */
@@ -1174,6 +1193,7 @@ async function requeueMidTurn($: Engine, run: Run, now: number): Promise<boolean
  */
 export async function finish(
   $: Engine, id: string, status: RunStatus, message: string, hasTimedOut = false, willPrompt = false, driver?: { lease?: LeaseIdentity },
+  reserved?: () => void,
 ): Promise<Run | null> {
   const now = await $.clock.now()
   const isOpenable = status === 'passed' || status === 'exhausted' || status === 'waived'
@@ -1201,7 +1221,7 @@ export async function finish(
             : step,
       ),
     }
-  })
+  }, reserved)
   stopTicker()
   isLive = false
   if (!isEnded || run === null) return null
@@ -3405,6 +3425,7 @@ const continues = (current: Run | null, prior: Run): boolean =>
 
 async function installRun($: Engine, run: Run, expected: LifecycleRecord, target?: ResumeTarget, prior?: Run): Promise<boolean> {
   if (!target) {
+    if (prior) return await patch($, prior.id, current => continues(current, prior) ? run : current) === run
     await update($, runAtom, () => run)
     return true
   }
@@ -3412,16 +3433,21 @@ async function installRun($: Engine, run: Run, expected: LifecycleRecord, target
   if (!(await boundary($, key))) return false
   run.resumeTarget = target
   let installed = false
-  await updateRecord($, target.root, target.branch, async one => {
-    if (!matchesResume(target, one) || one.postStatus !== expected.postStatus || JSON.stringify(one.findings) !== JSON.stringify(expected.findings)) return one
-    if (await isOwnedElsewhere($, target.root, target.branch)) return one
-    await update($, runAtom, current => {
-      if (prior ? !continues(current ?? null, prior) : current?.status === 'running') return current ?? null
-      installed = true
-      return run
+  const release = prior ? await reserveRunWrite() : undefined
+  try {
+    await updateRecord($, target.root, target.branch, async one => {
+      if (!matchesResume(target, one) || one.postStatus !== expected.postStatus ||
+          JSON.stringify(one.findings) !== JSON.stringify(expected.findings)) return one
+      if (await isOwnedElsewhere($, target.root, target.branch)) return one
+      await update($, runAtom, current => {
+        installed = prior ? continues(current ?? null, prior) : current?.status !== 'running'
+        return installed ? run : current ?? null
+      })
+      return installed && one.postStatus !== undefined ? { ...one, postStatus: undefined } : one
     })
-    return installed && one.postStatus !== undefined ? { ...one, postStatus: undefined } : one
-  })
+  } finally {
+    release?.()
+  }
   if (!installed && prior && continues(await getRun($), prior)) await pauseResume($, key, 'the selected lifecycle changed')
   return installed && await isRunning($, run.id)
 }
@@ -3630,7 +3656,7 @@ export function answerRun(rec: LifecycleRecord, ids: readonly string[], now: num
 }
 
 async function continueRound($: Engine, run: Run, head: string): Promise<void> {
-  if (!run.resumeTarget) return advance($, run.root, run.branch, false, 0, undefined, run.lease)
+  if (!run.resumeTarget) return advance($, run.root, run.branch, false, 0, run.lifecycle === 'post' ? run : undefined, run.lease)
   const target = { ...run.resumeTarget, head }
   if (!(await boundary($, { ...run, headSha: head, resumeTarget: target }))) return
   await advance($, run.root, run.branch, target, 0, run)
