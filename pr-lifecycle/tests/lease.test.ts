@@ -455,7 +455,8 @@ const grant = (reason: string) => async (rec: LifecycleRecord): Promise<Lifecycl
   ({ ...rec, grants: [...rec.grants, { n: 1, reason, head: rec.head, at: 1 }] })
 
 const merge = { tool: 'Bash' as const, command: 'gh pr merge 1 --merge' }
-const post = { scope: 'post' as const, head: 'a'.repeat(40), reason: 'reviewed separately', by: 'composer', at: 42 }
+const legacy = { scope: 'post' as const, head: 'a'.repeat(40), reason: 'reviewed separately', by: 'composer', at: 42 }
+const post = { ...legacy, prAtIssue: 1 }
 const security: LifecycleRecord['findings'] = [
   { ...P1, severity: 'P1', id: 'R1-1', round: 1, source: 'codex-review', reviewer: 'codex', isSecurity: true, headSeen: post.head, status: 'open', history: [] },
 ]
@@ -677,17 +678,47 @@ test('R120: a post issued before a PR exists keeps its head coverage without inf
   w.gh.hasPr = true
   expect((await $.tool.call(merge)).deny).toBeUndefined()
   expect(fake.objects.get(OBJECT)?.record).toMatchObject({ waivers: [{ scope: 'post', prAtIssue: null }] })
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
   w.gh.prHead = 'c'.repeat(40)
   expect((await $.tool.call(merge)).deny).toBeDefined()
-  expect(w.opened).toEqual([merge.command])
+  expect(w.opened).toEqual([merge.command, merge.command])
 })
 
 test('R120: an older shared branch waiver without issuance evidence is not proof that its PR was unknown', async ($, on) => {
-  const { w, fake } = await mergeWorld(on, { pr: undefined, phase: 'pre', waivers: [post] })
+  const { w, fake } = await mergeWorld(on, { pr: undefined, phase: 'pre', waivers: [legacy] })
   expect((await $.tool.call(merge)).deny).toContain('confirm')
   fake.down = true
   expect((await $.tool.call(merge)).deny).toContain('confirm')
   expect(w.opened).toEqual([])
+})
+
+test('R120: a legacy branch post cannot acquire an issuance PR through a move, online or offline, and does not block independent readiness', async ($, on) => {
+  const { w, fake, engine, mirror } = await mergeWorld(on, { pr: undefined, phase: 'pre', waivers: [legacy] })
+  await updateRecord(engine, '/repo', 'feat/x', rec => ({ ...rec, phase: 'post', pr: 1 }))
+  expect(fake.objects.get(OBJECT)?.record).toMatchObject({ movedTo: 1 })
+  expect(mirror()).toMatchObject({ phase: 'post', pr: 1, relayKey: '#1' })
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = false
+  await updateRecord(engine, '/repo', 'feat/x', rec => ({ ...rec, phase: 'ready' }))
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command])
+})
+
+test('R120: an old shared PR waiver needs reissuance even on the same PR; a fresh one works online and offline', async ($, on) => {
+  const { w, fake, mirror } = await mergeWorld(on, { waivers: [legacy] })
+  expect((await $.tool.call(merge)).deny).toContain('reissue')
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toContain('reissue')
+  fake.down = false
+  await say($, 'waive post reissued for this PR')
+  expect(mirror().waivers).toMatchObject([legacy, { scope: 'post', prAtIssue: 1 }])
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  fake.down = true
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  expect(w.opened).toEqual([merge.command, merge.command])
 })
 
 test('R120: a waiver already acknowledged for this lifecycle still works with an unrelated pending grant offline', async ($, on) => {
@@ -858,7 +889,7 @@ test('R120: confirming a post never releases a required check, a security hold o
 })
 
 test('R120: a local-only post waiver still releases this head without a relay', async ($, on) => {
-  const { w, fake, mirror } = await mergeWorld(on, { waivers: [post] }, false)
+  const { w, fake, mirror } = await mergeWorld(on, { waivers: [legacy] }, false)
   expect(mirror().relayRev).toBeUndefined()
   expect((await $.tool.call(merge)).deny).toBeUndefined()
   expect(w.opened).toEqual([merge.command])
