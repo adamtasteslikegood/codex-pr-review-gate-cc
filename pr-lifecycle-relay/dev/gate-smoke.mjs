@@ -11,12 +11,16 @@ const call = async (path, body) => {
 }
 const secret = crypto.randomUUID() + crypto.randomUUID()
 const key = '/branch/' + encodeURIComponent('feat/relay-check')
-const show = (name, a) => console.log(name.padEnd(28), a.status, JSON.stringify(a.json).slice(0, 110))
-show('claim lease', await call(key, { op: 'claim', holder: 'gate-session', secret }))
+const show = (name, a) => console.log(name.padEnd(28), a.status, JSON.stringify(a.json, (k, v) => k === 'leaseId' ? undefined : v).slice(0, 110))
+const claim = await call(key, { op: 'claim', holder: 'gate-session', secret })
+show('claim lease', claim)
 const read0 = await call(key, { op: 'read' }); show('read', read0)
 show('commit record', await call(key, { op: 'commit', rev: read0.json.rev, secret, record: { lifecycleId: 'lc-1', phase: 'pre-pr', branch: 'feat/relay-check' } }))
 show('log', await call(key, { op: 'log', at: Date.now(), kind: 'round', text: 'round 1 started', holder: 'gate-session' }))
 show('fileClaim', await call(key, { op: 'fileClaim', key: 'lc-1:f1:1', secret }))
 show('stale commit refused', await call(key, { op: 'commit', rev: 0, secret, record: {} }))
 show('repo list', await call('', { op: 'list' }))
-show('release lease', await call(key, { op: 'release', secret }))
+if (claim.status === 200 && claim.json.acquired && claim.json.lease.leaseId) {
+  const { token, leaseId } = claim.json.lease
+  show('release lease', await call(key, { op: 'releaseIf', holder: 'gate-session', token, leaseId, secret }))
+}

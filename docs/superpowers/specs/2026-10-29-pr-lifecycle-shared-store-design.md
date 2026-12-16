@@ -42,7 +42,7 @@ The validator (#33) and the conductor will read the same object, but they are no
 2. **Publish the destination.** `claim` the PR object, then `commit` the tombstone's `record` to it at `rev: 0`, with `from: '@<branch>'`. If the PR object is not at `rev: 0`, its record's `lifecycleId` decides: the same id means an earlier move got this far, so the move carries on at step 3; another id means the PR already has a lifecycle, and the record is kept by `snapshot` (`reason: 'move'`), as in section 8's recovery.
 3. **Finish.** Send `moveDone` to the branch object. It needs `operate` and the tombstone's `lifecycleId`, not the lease, since the lease was released at step 1. It drops the record copy from the tombstone, leaving `{ movedTo, lifecycleId }`. Sending it again is a no-op. Archives and filings stay where they are.
 
-From step 1 on, every record or lease op on the branch object (`commit`, `claim`, `beat`, `take`, `release`, `moveTo`), except a fresh start (below), answers **410** with `{ movedTo, lifecycleId }`. So no action-boundary beat on the branch key succeeds, and no source client dispatches. `read` answers 200 with the tombstone as the record; `archives`, `filing`, `log`, `snapshot` and `moveDone` work as before. A client whose `lifecycleId` matches follows it to the PR key, and so does a stale checkout still driving the branch key.
+From step 1 on, every record or lease op on the branch object (`commit`, `claim`, `beat`, `take`, `releaseIf`, `moveTo`), except a fresh start (below), answers **410** with `{ movedTo, lifecycleId }`. So no action-boundary beat on the branch key succeeds, and no source client dispatches. `read` answers 200 with the tombstone as the record; `archives`, `filing`, `log`, `snapshot` and `moveDone` work as before. A client whose `lifecycleId` matches follows it to the PR key, and so does a stale checkout still driving the branch key.
 
 **Recovery is the same from each state (Ruled).** A client that meets a tombstone still carrying `record` runs steps 2 and 3 itself before following. Each step is idempotent:
 
@@ -101,9 +101,9 @@ A "pure change" is marked at the call site (`updateRecord(..., { isPure: true })
 | `beat` (every 30 s today, `BEAT_MS`; 60 s recommended under decision 1) | `beat` |
 | `isOwnedElsewhere` / `isStillMine` | Between actions, answered from the `until` and `holder` that the last `claim`, `beat` or `read` returned. A network read happens only after that lease has lapsed, or when this session isn't the holder. **At an action boundary** (see the contract below), always a `beat`. |
 | `OWNER_STALE_MS` (120 s, R74) | `LEASE_MS` (120 s) |
-| standing down at the end of a run | `release` |
+| standing down at the end of a run | `releaseIf { holder, token, leaseId, secret }` on the original object (R119) |
 
-The lease is **fenced**: every new holder gets a higher `token`. It is also **bound to its holder's capability**: the same principal, and a secret whose hash matches.
+The lease is **fenced**: every new holder gets a higher `token` within one object incarnation. A new lease also gets a random `leaseId` so a delayed release cannot match a token reused after retention. A `claim` reports `acquired: true` for a new lease and `false` when renewing one; a move drops only a claim it knows it acquired. The lease is also **bound to its holder's capability**: the same principal, and a secret whose hash matches.
 
 **Decision P: a person's takeover of a live lease.** Today `claimRecord` lets an interactive session overwrite a live owner (`round.ts:416-419`); only a headless one is refused. The relay refuses any live lease held by another holder (423), and `isMine` also requires the holder's own secret. So even two sessions on one machine, under one principal, can't hand the record over. There are three options:
 
@@ -122,7 +122,7 @@ The lease is **fenced**: every new holder gets a higher `token`. It is also **bo
   - a filing POST.
 
   At each one, the driver sends `beat`, and it goes ahead only on a 200. That 200 is the server acknowledging that it still holds the lease at that moment.
-- **Any 409 or 423 of a lease op empties the cache at once.** That covers a `beat` or a `release` refused, and a `commit` refused by another holder's lease (423). The session then stands down as `standDown` does today. A plain revision 409 of a `commit` keeps the run (final review M1).
+- **A 409 or 423 invalidates the affected lease.** That covers a refused `beat` and a `commit` refused by another holder's lease (423). The session then stands down as `standDown` does today. A plain revision 409 of a `commit` keeps the run (final review M1). Cleanup forgets only the lease it retained, before sending `releaseIf`. A refusal or retry never clears a replacement, even for the same session (R119).
 - **The overlap is bounded, not zero.** An action that was already acknowledged and in flight when a `take` landed runs to its end: at most one step, capped by `stepTimeoutMinutes`. Its record commit is then refused by the revision and lease checks. Its outside effects were already sent. They are safe because each is idempotent or self-correcting:
   - a push lands on the PR branch, which the new driver fetches before acting (`round.ts`'s catch-up);
   - a filing goes through the ledger (section 7), so it is never posted twice;

@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 
-import { type As, CONTRACT, isMatch, PRINCIPALS, type Step, TIMES } from '../../pr-lifecycle/tests/contract.ts'
+import { type As, CONTRACT, isMatch, PRINCIPALS, type Step, TIMES, withLeaseId } from '../../pr-lifecycle/tests/contract.ts'
 import { ADAM, call, CODEX, grant, person, READER, seed, service, sign, start, stop } from './harness.ts'
 
 const tokens = new Map<As, string | undefined>()
@@ -48,8 +48,10 @@ for (const one of CONTRACT) {
       const res = await grant(tokens.get('ADAM')!, PRINCIPALS[given.as], given.repo, given.preset)
       assert.equal(res.status, 200)
     }
+    const replies: unknown[] = []
     for (const [n, step] of one.steps.entries()) {
-      const { res, isOk } = await replay(step)
+      const { res, isOk } = await replay(withLeaseId(step, replies))
+      replies.push(res.json)
       assert.ok(isOk, `step ${n} (${step.as} ${String(step.body.op)} ${step.path}): expected ${step.status} ${JSON.stringify(step.match ?? {})}, got ${res.status} ${JSON.stringify(res.json)}`)
     }
   })

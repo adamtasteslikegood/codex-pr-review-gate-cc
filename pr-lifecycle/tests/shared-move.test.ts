@@ -10,6 +10,7 @@ import {
   forgetLeases,
   forgetOptIns,
   HELD_PLACEHOLDER,
+  keptLease,
   latestArchive,
   liveRecords,
   logEvent,
@@ -152,10 +153,15 @@ async function codexMoves(fake: FakeRelay, pr: number): Promise<void> {
     [PATH, { op: 'moveTo', pr, secret: CODEX_SECRET }],
     [to, { op: 'claim', holder: 'codex-1', secret: CODEX_SECRET }],
     [to, { op: 'commit', rev: 0, record, from: '@feat/x', secret: CODEX_SECRET }],
-    [to, { op: 'release', secret: CODEX_SECRET }],
+    [to, { op: 'releaseIf', holder: 'codex-1', token: 1, secret: CODEX_SECRET }],
     [PATH, { op: 'moveDone', lifecycleId: record.lifecycleId }],
   ]
-  for (const [path, body] of steps) expect((await codex(fake, path, body)).status).toBe(200)
+  let leaseId: string | undefined
+  for (const [path, body] of steps) {
+    const reply = await codex(fake, path, body.op === 'releaseIf' ? { ...body, leaseId } : body)
+    expect(reply.status).toBe(200)
+    if (body.op === 'claim') leaseId = (reply.json.lease as { leaseId: string }).leaseId
+  }
 }
 
 test('a pre-PR record lives on the branch key and moves to the PR key on onOpened', { timeoutMs: 15_000 }, async ($, on) => {
@@ -396,7 +402,7 @@ test('a mirror of the branch\'s object is never taken for the PR object\'s revis
   await updateRecord($, '/repo', 'feat/x', grant('first'), { isPure: true })
   expect(fake.objects.get(PR_OBJECT)?.rev).toBe(2)
   // The first checkout's run ends: the lease its move kept goes back (Task 8), and session 2 may write.
-  await releaseLease($, '/repo', 'feat/x')
+  await releaseLease($, '/repo', 'feat/x', await keptLease($, '/repo', 'feat/x'))
   await updateRecord(other.$, '/repo', 'feat/x', grant('second'), { isPure: true })
   expect(reasons(recordAt(fake, PR_OBJECT))).toEqual(['first', 'second'])
   expect((other.store.get(KEY) as LifecycleRecord).relayKey).toBe(`#${PR}`)
@@ -681,29 +687,91 @@ test('a fresh start from the PR key over an unfinished move meets the relay\'s 4
   expect(recordAt(fake, PR_OBJECT).lifecycleId).toBe(old)
 })
 
+for (const retry of [false, true]) {
+  test(`R119: a claim following a tombstone releases the PR before the mirror catches up (retry: ${retry})`, async (_t, on) => {
+    const { fake, w, $ } = setup(on)
+    await saveRecord($, seed())
+    await codexMoves(fake, PR)
+    const claim = await claimLease($, '/repo', 'feat/x', false)
+    if (!('mine' in claim)) throw new Error('no PR lease')
+    expect(claim.mine).toMatchObject({ path: PR_PATH, holder: w.sessionId, token: 2 })
+    expect(local(w).relayKey).toBe('@feat/x')
+    fake.down = retry
+    await releaseLease($, '/repo', 'feat/x', claim.mine)
+    expect(local(w).relayKey).toBe('@feat/x')
+    if (retry) {
+      fake.down = false
+      expect(w.store.get(`${KEY}:relay-owed`)).toMatchObject([{ path: PR_PATH, body: { op: 'releaseIf', token: 2, holder: w.sessionId } }])
+      await updateRecord($, '/repo', 'feat/x', grant('retry'))
+    }
+    expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
+    expect(await keptLease($, '/repo', 'feat/x')).toBeUndefined()
+  })
+}
+
+test('R119: the same token on the PR after a move is not the branch lease', async (_t, on) => {
+  const { fake, $ } = setup(on)
+  await saveRecord($, seed())
+  const first = await claimLease($, '/repo', 'feat/x', false)
+  if (!('mine' in first)) throw new Error('no first lease')
+  await updateRecord($, '/repo', 'feat/x', opened(PR), { isPure: true })
+  await releaseLease($, '/repo', 'feat/x', first.mine)
+  expect(await keptLease($, '/repo', 'feat/x')).toMatchObject({ path: PR_PATH, token: first.mine.token })
+  expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe(first.mine.token)
+  expect(opsOf(fake, 'releaseIf')).toEqual([])
+})
+
 test('the claim the move takes is kept as the mover\'s lease; a lost release of it at the run\'s end is owed, and sent after the next call that lands', async (_t, on) => {
   const { w, fake, $, onSend } = setup(on)
   await saveRecord($, seed())
   await updateRecord($, '/repo', 'feat/x', opened(PR), { isPure: true })
   // Task 8: the move's claim on the PR object is this session's lease, never released and claimed again, and never locks it out.
-  expect(opsOf(fake, 'release')).toHaveLength(0)
+  expect(opsOf(fake, 'releaseIf')).toHaveLength(0)
   expect(fake.objects.get(PR_OBJECT)?.lease?.holder).toBe(w.sessionId)
   await updateRecord($, '/repo', 'feat/x', grant('kept'), { isPure: true })
   expect(reasons(recordAt(fake, PR_OBJECT))).toEqual(['kept'])
   // The run ends with the relay down: its release is owed.
   onSend.fn = body => {
-    fake.down = body.op === 'release'
+    fake.down = body.op === 'releaseIf'
   }
-  await releaseLease($, '/repo', 'feat/x')
+  await releaseLease($, '/repo', 'feat/x', await keptLease($, '/repo', 'feat/x'))
   onSend.fn = undefined
   fake.down = false
   expect(fake.objects.get(PR_OBJECT)?.lease).not.toBeNull()
-  expect((w.store.get(`${KEY}:relay-owed`) as { body: { op: string } }[]).map(one => one.body.op)).toEqual(['release'])
+  expect(w.store.get(`${KEY}:relay-owed`)).toMatchObject([{ path: PR_PATH, body: { op: 'releaseIf', token: 1, holder: w.sessionId } }])
   // No wait for the lease to lapse: the load's read lands, the release goes after it, and the commit is taken.
   await updateRecord($, '/repo', 'feat/x', grant('next'), { isPure: true })
   expect(reasons(recordAt(fake, PR_OBJECT))).toEqual(['kept', 'next'])
   expect(w.store.get(`${KEY}:relay-owed`)).toBeUndefined()
+  expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
 })
+
+for (const disposition of ['new', 'renewed', 'unknown']) {
+  test(`R119: a failed move releases only a confirmed new claim (${disposition})`, async (_t, on) => {
+    const { w, fake, $ } = setup(on)
+    await saveRecord($, seed())
+    if (disposition === 'renewed') await claimLease($, '/repo', 'feat/x', false)
+    let fired = false
+    const move = engineOf(w, async (url, init) => {
+      const op = JSON.parse(bodyText(init) ?? '{}').op
+      if (op === 'claim' && disposition === 'renewed') await claimLease($, '/repo', 'feat/x', true)
+      if (op === 'commit' && !fired) {
+        fired = true
+        fake.objects.get(OBJECT)!.rev += 1
+      }
+      const reply = await fake.fetch(url, init)
+      if (op !== 'claim' || disposition !== 'unknown') return reply
+      const json = JSON.parse(reply.text)
+      delete json.acquired
+      return { ...reply, text: JSON.stringify(json) }
+    }, w.store, w.sessionId)
+    await thrown(updateRecord(move, '/repo', 'feat/x', opened(PR)))
+    expect(fired).toBe(true)
+    expect(opsOf(fake, 'releaseIf')).toHaveLength(disposition === 'new' ? 1 : 0)
+    if (disposition === 'new') expect(fake.objects.get(OBJECT)?.lease).toBeNull()
+    else expect(fake.objects.get(OBJECT)?.lease?.token).toBe(disposition === 'renewed' ? 2 : 1)
+  })
+}
 
 test('a plain 409 at the move\'s commit never releases the lease this session already drives with: its next beat renews it (final review M1)', async (_t, on) => {
   const { w, fake, $, onSend } = setup(on)
@@ -721,7 +789,7 @@ test('a plain 409 at the move\'s commit never releases the lease this session al
   await thrown(updateRecord($, '/repo', 'feat/x', opened(PR), { isPure: true }))
   onSend.fn = undefined
   expect(isArmed).toBe(false)
-  expect(opsOf(fake, 'release')).toEqual([])
+  expect(opsOf(fake, 'releaseIf')).toEqual([])
   expect(recordAt(fake, PR_OBJECT)?.pr).toBe(PR)
   // The driver still holds its lease: its next beat renews it, on whichever object the record is on now.
   expect(await beatLease($, '/repo', 'feat/x')).toMatchObject({ mine: { holder: w.sessionId } })
