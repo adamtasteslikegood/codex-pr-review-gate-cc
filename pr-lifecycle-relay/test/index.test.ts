@@ -165,8 +165,25 @@ describe('the index', () => {
 })
 
 describe('retention', () => {
-  before(startWith({}))
+  before(startWith({ LEASE_MS: '60000' }))
   after(stop)
+
+  test('a live release from a retired PR cannot match its recreated lease even with the same token', async () => {
+    const repo = 'idx/release'
+    await grantRepo(repo)
+    const path = prPath(42, repo)
+    await commit(path, { ...live('archived'), phase: 'archived' })
+    const claim = async () => (await call(adam, { op: 'claim', holder: 's', secret: SECRET }, path)).json.lease as { token: number; leaseId: string; until: number }
+    const first = await claim()
+    await deleted(path)
+    const next = await claim()
+    assert.equal(first.token, next.token)
+    assert.ok(Date.now() < first.until)
+    const release = { op: 'releaseIf', secret: SECRET, holder: 's', token: first.token }
+    assert.equal((await call(adam, { ...release, leaseId: first.leaseId }, path)).status, 409)
+    assert.notEqual(first.leaseId, next.leaseId)
+    assert.equal((await call(adam, { ...release, leaseId: next.leaseId }, path)).status, 200)
+  })
 
   test('an archived PR object is deleted after RETENTION_MS', async () => {
     const repo = 'idx/six'

@@ -1622,6 +1622,216 @@ test('allow adds rounds but settles no deferral: the record stays awaiting, and 
   expect(w.prompts.at(-1)).toContain('Their options:')
 })
 
+const toParallelPost = async ($: Parameters<TestBody>[0], w: World) => {
+  w.git.numstat = '10\t2\tsrc/auth/login.ts'
+  w.git.roster = '{"checks":[],"waitCapMinutes":1}'
+  w.gh.hasPr = true
+  await say($, 'start dev')
+  await w.clock.advance(90_000)
+  expect(w.run?.pending.map(one => one.role)).toEqual(['review', 'challenge'])
+}
+
+for (const timing of ['before the command', 'during the PR read']) {
+  test(`waive post waits for classification of an answer received ${timing} (R118)`, async ($, on) => {
+    const w = world(on)
+    await toParallelPost($, w)
+    const complete = async () => {
+      w.gh.onPrView = undefined
+      await done($, turn(review('r1-review', 'FAIL', [{ ...P1, title: 'Synthetic security finding' }]), 'agent-1'))
+    }
+    if (timing === 'before the command') await complete()
+    else w.gh.onPrView = complete
+    const prompts = w.prompts.length
+    const post = await say($, 'waive post reviewed by hand')
+    expect(post.text).toContain('classified')
+    expect(post.text).toContain('retry')
+    expect(w.run?.pending[0]?.answer).toContain('r1-review')
+    expect(w.run?.findings).toEqual([])
+    expect((await recordOf(w)).waivers).toEqual([])
+    await w.clock.advance(1000)
+    expect(w.prompts).toHaveLength(prompts)
+    await done($, turn(review('r1-challenge', 'PASS'), 'agent-2'))
+    expect((await say($, 'waive post reviewed by hand')).text).toContain('/pr-gate waive R1-1 <reason>')
+    expect((await recordOf(w)).waivers).toEqual([])
+  })
+}
+
+test('waive post and a reviewer answer cannot split the record write from the run transition (R118)', async ($, on) => {
+  const w = world(on)
+  await toParallelPost($, w)
+  let answering: Promise<unknown> | undefined
+  let buffered = false
+  w.beforeRead = async key => {
+    if (key !== OWNER || (await recordOf(w)).waivers.length === 0) return
+    w.beforeRead = undefined
+    answering = done($, turn(review('r1-review', 'PASS'), 'agent-1'))
+    await w.clock.advance(1000)
+    buffered = w.run?.pending[0]?.answer !== undefined
+  }
+  const post = await say($, 'waive post reviewed by hand')
+  expect(answering).not.toBeUndefined()
+  await answering
+  expect(buffered).toBe(false)
+  expect(post.text).toContain('waived post-PR review')
+  expect(w.run?.status).toBe('waived')
+  expect((await recordOf(w)).waivers).toHaveLength(1)
+})
+
+test('waive post does not deadlock a second command while logging the first change of owner (R118)', async ($, on) => {
+  const w = world(on)
+  await toPost($, w)
+  w.store.set(OWNER, { sessionId: 'previous', beatAt: 1000 })
+  let second: ReturnType<typeof say> | undefined
+  w.beforeRead = async key => {
+    if (key !== OWNER || (await recordOf(w)).waivers.length === 0) return
+    w.beforeRead = undefined
+    second = say($, 'waive post second')
+    await w.clock.advance(1000)
+  }
+  expect((await say($, 'waive post first')).text).toContain('waived post-PR review')
+  expect((await second)?.text).toContain('No post waiver was recorded.')
+  expect((await recordOf(w)).waivers.map(one => one.reason)).toEqual(['first'])
+})
+
+test('waive post prevents a delayed round continuation from restarting the same run', async ($, on) => {
+  const w = world(on)
+  await toTriage($, w)
+  w.git.head = 'e'.repeat(40)
+  w.gh.prHead = w.git.head
+  await done($, triaged('r2-triage', [{ id: 'G2-1', action: 'fixed', severity: 'P1', isSecurity: true, replyId: '991' }]))
+  expect(w.run?.phase).toBe('verify')
+  let reply = ''
+  w.git.onRoster = async () => {
+    if ((await recordOf(w)).rounds.length < 2) return
+    w.git.onRoster = undefined
+    reply = String((await say($, 'waive post reviewed by hand')).text)
+  }
+  await done($, accept('r2-verify', w))
+  expect(reply).toContain('waived post-PR review')
+  expect(w.run?.status).toBe('waived')
+  expect(w.run?.round).toBe(2)
+})
+
+test('waive post refuses a hold still in live triage without ending the review or prompting the agent', async ($, on) => {
+  const w = world(on)
+  await toTriage($, w)
+  const run = await runOf(w)
+  expect(run.findings.find(one => one.id === 'G2-1')?.isSecurity).toBe(true)
+  expect((await recordOf(w)).findings).toEqual([])
+  const prompts = w.prompts.length
+  const post = await say($, 'waive post reviewed by hand')
+  expect(post.text).toContain('/pr-gate waive G2-1 <reason>')
+  expect(post.text).toContain('No post waiver was recorded.')
+  expect((await say($, 'waive G2-1 reviewed by hand')).text).toContain('there is no finding G2-1')
+  expect(post.text).toContain('wait for triage to record G2-1 before using /pr-gate waive G2-1 <reason>')
+  await w.clock.advance(1000)
+  expect((await recordOf(w)).waivers).toEqual([])
+  expect((await runOf(w)).id).toBe(run.id)
+  expect((await runOf(w)).status).toBe('running')
+  expect((await runOf(w)).phase).toBe('triage')
+  expect(w.prompts).toHaveLength(prompts)
+})
+
+test('waive post sees a hold that reaches triage during the PR read', async ($, on) => {
+  const w = world(on)
+  w.git.roster = roster
+  await toPost($, w)
+  w.gh.onPrView = async () => {
+    w.gh.onPrView = undefined
+    w.gh.comments = [inline(11, '**P1** security finding', w.gh.prHead)]
+    w.gh.reviews = covers(w.gh.prHead)
+    await w.clock.advance(30_000)
+  }
+  const post = await say($, 'waive post reviewed by hand')
+  expect(post.text).toContain('/pr-gate waive G2-1 <reason>')
+  expect(post.text).toContain('wait for triage')
+  expect((await recordOf(w)).waivers).toEqual([])
+  expect((await runOf(w)).phase).toBe('triage')
+})
+
+test('waive post checks the locked record even when live triage has no hold', async ($, on) => {
+  const w = world(on)
+  await toTriage($, w, '**P1** the counter is incorrect')
+  w.gh.onPrView = async () => {
+    const findings = (await runOf(w)).findings.map(one => ({ ...one, isSecurity: true }))
+    w.store.set(KEY, { ...await recordOf(w), findings })
+  }
+  const post = await say($, 'waive post reviewed by hand')
+  expect(post.text).toContain('/pr-gate waive G2-1 <reason>')
+  expect(post.text).not.toContain('wait for triage')
+  expect((await recordOf(w)).waivers).toEqual([])
+  expect((await runOf(w)).phase).toBe('triage')
+})
+
+test('waive post during non-security triage still covers the PR head and tells the agent once', async ($, on) => {
+  const w = world(on)
+  await toTriage($, w, '**P1** the counter is incorrect')
+  const prompts = w.prompts.length
+  const post = await say($, 'waive post reviewed by hand')
+  expect(post.text).toContain('waived post-PR review')
+  expect((await recordOf(w)).waivers.map(one => [one.scope, one.head])).toEqual([['post', w.gh.prHead]])
+  expect((await runOf(w)).status).toBe('waived')
+  await w.clock.advance(1000)
+  expect(w.prompts).toHaveLength(prompts + 1)
+  expect(w.prompts.at(-1)).toContain('the person waived post-PR review')
+})
+
+test('waive post does not use or end live triage on another branch', async ($, on) => {
+  const w = world(on)
+  await toTriage($, w)
+  w.git.branch = 'feat/y'
+  w.gh.headRef = 'feat/y'
+  w.gh.pr = 2
+  expect((await say($, 'waive post reviewed by hand')).text).toContain('waived post-PR review for feat/y')
+  expect((await recordOf(w)).waivers).toEqual([])
+  expect((await runOf(w)).phase).toBe('triage')
+})
+
+test('waive post does not apply to a fresh lifecycle started during the PR read', async ($, on) => {
+  const w = world(on)
+  await toTriage($, w, 'nit: rename this')
+  w.gh.onPrView = async () => {
+    w.gh.onPrView = undefined
+    await say($, 'reset')
+    await say($, '')
+  }
+  const post = await say($, 'waive post reviewed by hand')
+  expect((await recordOf(w)).generation).toBe(1)
+  expect((await recordOf(w)).waivers).toEqual([])
+  expect((await runOf(w)).status).toBe('running')
+  expect(post.text).not.toContain('waived post-PR review')
+})
+
+test('waive post still accepts non-security feedback in late triage after ready', async ($, on) => {
+  const w = world(on)
+  w.git.roster = '{"reviewers":[],"trusted":["claude[bot]"],"checks":[]}'
+  await toReady($, w)
+  w.gh.comments = [inline(21, '**P1** the counter is incorrect', w.gh.prHead)]
+  await say($, 'resume')
+  expect((await runOf(w)).phase).toBe('triage')
+  expect((await say($, 'waive post reviewed by hand')).text).toContain('waived post-PR review')
+  expect((await runOf(w)).status).toBe('waived')
+})
+
+test('waive post checks the locked base even when no run is in flight', async ($, on) => {
+  const w = world(on)
+  await toReady($, w)
+  w.gh.onPrView = async () => {
+    w.gh.onPrView = undefined
+    w.store.set(KEY, { ...await recordOf(w), base: 'main' })
+  }
+  expect((await say($, 'waive post reviewed by hand')).text).toContain('No post waiver was recorded.')
+  expect((await recordOf(w)).waivers).toEqual([])
+})
+
+test('waive post refuses a different PR on the same branch even with no run in flight', async ($, on) => {
+  const w = world(on)
+  await toReady($, w)
+  w.gh.pr = 2
+  expect((await say($, 'waive post reviewed by hand')).text).toContain('No post waiver was recorded.')
+  expect((await recordOf(w)).waivers).toEqual([])
+})
+
 test('a deferred security P1 is released only by a waiver naming it, not by waive post', async ($, on) => {
   const w = world(on)
   await toAwaiting($, w, '**P1** SQL injection', { isSecurity: true })
@@ -2504,7 +2714,7 @@ for (const scope of ['pre', 'post'] as const) {
       const rec = await recordOf(w)
       expect(rec.waivers).toEqual([{
         scope, reason: 'checked separately', by: via === 'composer' ? via : 'pane', at: 2000,
-        head: w.git.head, ...(scope === 'pre' ? { base: 'dev' } : {}),
+        head: w.git.head, ...(scope === 'pre' ? { base: 'dev' } : { prAtIssue: 1 }),
       }])
       const audits = rec.log?.filter(one => one.kind === 'person') ?? []
       expect(audits).toHaveLength(1)

@@ -44,6 +44,7 @@ import {
   awaitsLate,
   badOptionsNote,
   boundary,
+  claimDriver,
   claimRecord,
   closeLifecycle,
   configFor,
@@ -74,11 +75,12 @@ import {
   onAnswer,
   onTurnStart,
   PANE,
-  paneConfirmation,
+  confirmPanePre,
   paneKey,
   paneRun,
   patch,
   prStateOf,
+  reserveRunWrite,
   resumeQueued,
   say,
   securityBlockedIds,
@@ -92,11 +94,12 @@ import {
 } from './round'
 import type { Config, PaneTarget, RecordKey } from './round'
 import { renderPane } from './pane'
+import { keyPath, relayCall, relayOf } from './relay'
 import {
-  beatLease, inspectionOrigin, inspectRecords, latestArchive, liveRecords, loadRecord, logEvent, relayLog, RelayRefused, releaseLease, stuckFilings, transact,
-  updateRecord, upsertRecord,
+  acknowledgedPost, confirmMergePost, inspectionOrigin, inspectRecords, latestArchive, liveRecords, loadRecord, logEvent, relayLog, RelayRefused, releaseLease,
+  beatLease, stuckFilings, transact, updateRecord, upsertRecord,
 } from './store'
-import type { Inspection, RelayLine, RelayLog } from './store'
+import type { Inspection, LeaseIdentity, RelayLine, RelayLog } from './store'
 import { checkoutProblem, matchesResume, selectResume } from './resume'
 import type { Selection } from './resume'
 
@@ -255,7 +258,8 @@ const startGate = async ($: Engine, want: Start): Promise<string> => {
   if (target && (root !== target.root || branch !== target.branch)) return changed
   if (branch === '' || branch === 'HEAD') return 'Not started: HEAD is detached, so there is no branch to open a PR from.'
   // A start or a resume takes the record for this session (#13); a headless one never takes it from another.
-  if (!target && !(await claimRecord($, root, branch))) return `Not started: ${heldNoteOf() ?? 'another session runs this lifecycle'}.`
+  let driver = target ? undefined : await claimDriver($, root, branch)
+  if (!target && !driver) return `Not started: ${heldNoteOf() ?? 'another session runs this lifecycle'}.`
   const known = await loadRecord($, root, branch)
   if (target && !matchesResume(target, known)) return changed
   // A PR merged or closed since: nothing more to review on it, and its record is archived (R62).
@@ -308,8 +312,12 @@ const startGate = async ($: Engine, want: Start): Promise<string> => {
     if (head !== target.head) return changed
     const again = await selectResume($, root, sessionCwd, config.bases, `#${target.pr}`)
     if (typeof again === 'string' || JSON.stringify(again) !== JSON.stringify(selection) || (await getRun($))?.status === 'running') return changed
-    if (!(await claimRecord($, root, branch, selection))) return `Not resumed: ${heldNoteOf() ?? 'another session runs this lifecycle'}. ${retry}`
-    if (!(await boundary($, target.isShared ? { root, branch, resumeTarget: target } : target))) return changed
+    driver = await claimDriver($, root, branch, selection)
+    if (!driver) return `Not resumed: ${heldNoteOf() ?? 'another session runs this lifecycle'}. ${retry}`
+    if (!(await boundary($, target.isShared ? { root, branch, resumeTarget: target } : target))) {
+      await releaseLease($, root, branch, driver.lease)
+      return changed
+    }
   }
   // Read, rebuilt and written under the record's lock (R1-6): a waiver or grant given meanwhile is not overwritten. Only git and gh
   // run inside it; the controller runs after.
@@ -385,7 +393,7 @@ const startGate = async ($: Engine, want: Start): Promise<string> => {
     throw error
   })
   if (made === 'changed' || (target && !made)) {
-    await releaseLease($, root, branch)
+    await releaseLease($, root, branch, driver?.lease)
     return changed
   }
   if (made === null) return 'Not started: another writer changed the shared lifecycle record meanwhile, and nothing was saved; run /pr-gate again.'
@@ -423,14 +431,15 @@ const startGate = async ($: Engine, want: Start): Promise<string> => {
     return `Gate passed without Codex: ${scope.why}.${note}`
   }
   if (target && (!(await boundary($, { root, branch, resumeTarget: target })) || (await getRun($))?.status === 'running')) {
-    await releaseLease($, root, branch)
+    await releaseLease($, root, branch, driver?.lease)
     return changed
   }
   try {
-    await advance($, root, branch, target ?? (want.isHeldCall !== true))
+    if (target) await advance($, root, branch, { ...target, lease: driver?.lease })
+    else await advance($, root, branch, want.isHeldCall !== true, 0, undefined, driver?.lease)
   } catch (error) {
     if (!target || !(isKeptBy(error) || await isStoodDownBy($, target, error))) throw error
-    await releaseLease($, root, branch)
+    await releaseLease($, root, branch, driver?.lease)
     return changed
   }
   const run = note === '' ? await getRun($) : await patch($, (await getRun($))?.id ?? '', one => withScopeNote(one, note))
@@ -444,7 +453,7 @@ const startGate = async ($: Engine, want: Start): Promise<string> => {
   if (run === null || run.status !== 'running') {
     const after = (await loadRecord($, root, branch)) ?? rec
     if (target && (!matchesResume(target, after) || after.postStatus === 'stopped' || await isOwnedElsewhere($, root, branch))) {
-      await releaseLease($, root, branch)
+      await releaseLease($, root, branch, driver?.lease)
       return changed
     }
     const said = after.message === undefined ? '' : ` (${after.message})`
@@ -838,14 +847,32 @@ const judgeMerge = async ($: Engine, action: PrAction): Promise<string | undefin
   // Ready, or waived, means for the base it was reviewed against: a PR retargeted since holds (its base's settings and roster were
   // not applied; gate R2-3, R4-1).
   const isOnBase = rec !== undefined && rec.base === pr.baseRefName
-  const isWaived = isOnBase && rec?.waivers.some(one => one.scope === 'post' && one.head === pr.headRefOid) === true
-  const standing = rec === undefined ? undefined : await gatherStanding($, rec, pr, action.repo)
+  const isWaived = isOnBase && rec.waivers.some(one => one.scope === 'post' && one.head === pr.headRefOid)
+  let standing = rec === undefined ? undefined : await gatherStanding($, rec, pr, action.repo)
+  const ready = rec !== undefined && rec.phase === 'ready' && isOnBase && rec.head === pr.headRefOid && mergeHolds(rec).length === 0
   // Whichever lets it through, CI on the head must be green too (R1-9); a waiver does not release a required check (R86).
-  if (isWaived && rec !== undefined && securityHolds(rec).length === 0) return standing === undefined ? undefined : ciHold(action, pr, standing)
+  if (isWaived && securityHolds(rec).length === 0) {
+    const proof = await confirmMergePost($, rec, pr.number, pr.headRefOid)
+    if (proof === 'confirmed') return standing === undefined ? undefined : ciHold(action, pr, standing)
+    if (proof === 'conflict' || !ready) {
+      const legacy = rec.waivers.filter(one => one.scope === 'post' && one.head === pr.headRefOid).every(one => one.prAtIssue === undefined)
+      return [
+        `pr-gate: ${action.via} is held: the shared store could not confirm the post waiver for PR #${pr.number} at ${pr.headRefOid.slice(0, 7)}.`,
+        legacy
+          ? `Do not merge another way. The old waiver lacks its original PR information. Ask the person to reissue /${COMMAND} waive post <reason> or finish the review.`
+          : 'Do not merge another way. Check the shared store and retry after the waiver is confirmed or the review is complete.',
+      ].join('\n')
+    }
+    if (standing && standing.setAside.length > 0) {
+      const waivers = rec.waivers.filter(one => one.scope !== 'post' || one.head !== pr.headRefOid)
+      standing = await gatherStanding($, { ...rec, waivers }, pr, action.repo)
+    }
+  }
   // The same predicate as the controller's ready (R39): ready for this head, and nothing holds the merge.
-  if (rec !== undefined && rec.phase === 'ready' && isOnBase && rec.head === pr.headRefOid && mergeHolds(rec).length === 0) {
+  if (ready) {
     // A trusted reviewer is never waited for (R76): what it posted after ready is triaged before the merge, never merged past.
-    const late = await untriagedFeedback($, rec)
+    const readOnly = rec.relayRev !== undefined && rec.waivers.some(one => one.scope === 'post')
+    const late = await untriagedFeedback($, rec, readOnly)
     if (late === undefined) {
       return [
         `pr-gate: ${action.via} is held: gh could not read PR #${pr.number}'s reviews, so the guard cannot tell whether any arrived ` +
@@ -1224,8 +1251,10 @@ async function paneProblem($: Engine, pane: PaneTarget): Promise<string | undefi
   }
   const current = await loadRecord($, root, branch)
   if (!current || paneKey(current, await getRun($), slug) !== pane.key) return stalePane
-  if (record.relayRev !== undefined && !('mine' in await beatLease($, root, branch, async () => false))) {
-    return 'Not applied: the relay could not confirm ownership. Check /pr-gate status.'
+  if (record.relayRev !== undefined) {
+    const lease = await beatLease($, root, branch, async () => false)
+    if (!('mine' in lease)) return 'Not applied: the relay could not confirm ownership. Check /pr-gate status.'
+    pane.lease = lease.mine
   }
   if (await isOwnedElsewhere($, root, branch)) return 'Not applied: another session owns this review.'
   return undefined
@@ -1270,16 +1299,18 @@ const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTa
     if (pane) {
       const problem = await paneProblem($, pane)
       if (problem) return problem
-    } else if (isPerson(origin)) await claimRecord($, run.root, run.branch)
+      pane.release = await reserveRunWrite()
+    }
+    const driver = !pane && isPerson(origin) ? (await claimDriver($, run.root, run.branch)) ?? {} : undefined
     if (!pane) dropQueued(run)
-    const ended = await finish($, run.id, 'stopped', 'Stopped by the person.', false, isPerson(origin), pane)
+    const ended = await finish($, run.id, 'stopped', 'Stopped by the person.', false, isPerson(origin), driver, pane?.release, pane)
     if (pane && !ended) return pane.attemptSaved ? 'The review changed after the attempt was saved. Check /pr-gate status.' : stalePane
     if (pane) {
       dropQueued(run)
       pane.accepted = true
     }
     if (isPerson(origin)) {
-      const key = { ...run, paneRecord: pane?.record, paneLease: pane?.lease }
+      const key = { ...(ended ?? run), paneRecord: pane?.record, paneLease: pane?.lease }
       await tellAgent($, key, 'stopped the gate', 'stop waiting on it. Opening and merging stay held; /pr-gate resume continues it.')
     }
     return `/${COMMAND} stopped. The record stays: /${COMMAND} resume continues it. Opening and merging stay held.`
@@ -1308,9 +1339,7 @@ const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTa
   const now = await $.clock.now()
   // The person's waive, allow or reset takes the record for this session (#13), once it is accepted: what it starts is this
   // session's to run. A refused one leaves the record with its owner.
-  const take = async (): Promise<void> => {
-    await claimRecord($, root, branch)
-  }
+  const take = async () => (await claimDriver($, root, branch)) ?? {}
   const isRunning = run !== null && run.status === 'running'
   const isOurs = isRunning && run.root === root && run.branch === branch
   const none = `/${COMMAND}: there is no lifecycle for ${branch} yet: /${COMMAND} starts one.`
@@ -1321,8 +1350,8 @@ const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTa
     return `/${COMMAND}: ${await startGate($, { base: rest[0] })}`
   }
   if (verb === 'reset') {
-    await take()
-    if (isOurs) await finish($, run.id, 'stopped', 'Reset by the person.')
+    const driver = await take()
+    if (isOurs) await finish($, run.id, 'stopped', 'Reset by the person.', false, false, driver)
     // The whole record is kept under an archive key; the branch's own key keeps only what a fresh start must not repeat (R47).
     const did = await archiveLifecycle($, root, branch, now)
     dropQueued({ root, branch })
@@ -1461,6 +1490,7 @@ const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTa
     if (pane) {
       const problem = await paneProblem($, pane)
       if (problem) return problem
+      pane.release = await reserveRunWrite()
     }
     const waived = await upsertRecord($, root, branch, async one => {
       const live = pane ? await paneRun($, pane, one) : null
@@ -1490,13 +1520,13 @@ const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTa
     }, { isPure: !pane })
     if (refusal !== undefined || waived === undefined) return refusal ?? (pane ? stalePane : `/${COMMAND}: no pre waiver was recorded.`)
     if (pane) {
-      const pending = await paneConfirmation($, pane, waived, run)
+      const pending = await confirmPanePre($, pane, waived, run)
       if (pending) return pending
       pane.accepted = true
     }
-    if (!pane || !isOurs) await take()
+    const driver = !pane || !isOurs ? await take() : undefined
     if (isOurs && run.lifecycle === 'pre') {
-      const ended = await finish($, run.id, 'waived', `Waived: ${reason}`, false, false, pane)
+      const ended = await finish($, run.id, 'waived', `Waived: ${reason}`, false, false, driver, pane?.release, pane)
       if (pane && !ended) return `/${COMMAND} waived pre-PR review for ${branch}. The run changed; check /${COMMAND} status.`
     }
     const key = { ...waived, paneRecord: pane?.record }
@@ -1509,35 +1539,90 @@ const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTa
     )
   }
   // waive post: the head GitHub reports for the PR, which is what the merge guard checks.
-  const postRefusal = (current: LifecycleRecord | undefined): string | undefined => {
-    const security = current === undefined ? [] : securityHolds(current)
+  const postRun = (candidate: Run | null | undefined): Run | undefined =>
+    candidate?.status === 'running' && candidate.lifecycle === 'post' && candidate.root === root && candidate.branch === branch ? candidate : undefined
+  const expected = postRun(run)
+  const changed = pane ? stalePane : `/${COMMAND}: the review changed. No post waiver was recorded. Check /${COMMAND} status and try again.`
+  const postRefusal = (current: LifecycleRecord | undefined, live: Run | undefined): string | undefined => {
+    if (current?.lifecycleId !== stored?.lifecycleId || current?.generation !== stored?.generation || current?.pr !== stored?.pr ||
+        current?.base !== stored?.base || current?.phase !== stored?.phase || live?.id !== expected?.id || live?.round !== expected?.round ||
+        live?.resumeTarget?.lifecycleId !== expected?.resumeTarget?.lifecycleId) return changed
+    if (live && (!current || (current.phase !== 'post' && current.phase !== 'ready') || live.base !== current.base ||
+        (live.resumeTarget && !matchesResume(live.resumeTarget, current)))) return changed
+    if (live?.pending.some(one => one.answer !== undefined)) {
+      return `/${COMMAND}: wait until the completed answer is classified or discarded, then retry. No post waiver was recorded.`
+    }
+    if (!current || current.phase === 'archived') return undefined
+    const security = securityHolds(current)
+    if (security.length === 0 && live) security.push(...securityHolds({ findings: live.findings, waivers: current.waivers }))
     if (security.length === 0) return undefined
     const one = security.length === 1
+    const unsaved = security.filter(finding => !current.findings.some(saved => saved.id === finding.id))
+    const wait = unsaved.length === 0 ? '' : `wait for triage to record ${ids(unsaved)} before using `
     return (
       `/${COMMAND}: ${ids(security)} ${one ? 'is a security P1' : 'are security P1s'} holding the merge of ${branch}, and only a waiver naming ` +
-      `${one ? 'it' : 'each'} releases ${one ? 'it' : 'them'}: ${security.map(each => `/${COMMAND} waive ${each.id} <reason>`).join(', ')}. ` +
+      `${one ? 'it' : 'each'} releases ${one ? 'it' : 'them'}: ${wait}${security.map(each => `/${COMMAND} waive ${each.id} <reason>`).join(', ')}. ` +
       'No post waiver was recorded.'
     )
   }
-  let refusal = postRefusal(rec)
-  if (refusal) return refusal
+  let refusal = postRefusal(stored, expected)
+  if (refusal !== undefined) return refusal
   if (pane) {
     const problem = await paneProblem($, pane)
     if (problem) return problem
-  } else await take()
+  }
   const pr = pane?.record.pr !== undefined
     ? { number: pane.record.pr, headRefOid: head, headRefName: branch, baseRefName: pane.record.base }
     : await openPrOf($, root, branch)
+  if (pr && rec?.pr !== undefined && pr.number !== rec.pr) return changed
+  if (pr && rec && pr.baseRefName !== rec.base) {
+    return `/${COMMAND}: reviewed for ${rec.base}, but PR #${pr.number} now targets ${pr.baseRefName}. No post waiver was recorded. Check /${COMMAND} status.`
+  }
+  if (pr && (rec?.relayRev === undefined || rec.pr === undefined)) {
+    const relay = await relayOf($, root, pr.baseRefName)
+    if (!('local' in relay)) {
+      const repo = await inspectionOrigin($, root)
+      const read = repo?.host === 'github.com' ? await relayCall($, relay, keyPath(repo.slug, `#${pr.number}`), { op: 'read' }) : undefined
+      if (!read || !('status' in read) || read.status !== 200 || read.json.rev !== 0 || read.json.record !== null || read.json.lease !== null) {
+        return `/${COMMAND}: no shared PR record here. Check /${COMMAND} status #${pr.number} and retry in the owning checkout. No post waiver was recorded.`
+      }
+    }
+  }
   const at = pr?.headRefOid ?? head
   // A record started here only carries the waiver: its base is the PR's, else the default branch (R1-5), else the first gated base.
   const fallback = rec === undefined && pr === undefined ? (await defaultBranchOf($, root)).name : undefined
-  const waived = await upsertRecord($, root, branch, async one => {
+  const recheckPost = async (one: LifecycleRecord | undefined): Promise<string | undefined> => {
     if (pane) {
       const live = await paneRun($, pane, one)
-      if (live === undefined) return undefined
-      refusal = bufferedAnswer(live) ?? postRefusal(one) ?? (one && live ? postRefusal({ ...one, findings: live.findings }) : undefined)
-      if (refusal) return undefined
+      return live === undefined ? stalePane : postRefusal(one, postRun(live))
     }
+    let why: string | undefined
+    await update($, runAtom, live => {
+      why = postRefusal(one, postRun(live))
+      return live ?? null
+    })
+    return why
+  }
+  let driver: { lease?: LeaseIdentity } | undefined
+  const failedPost = async (error: unknown): Promise<undefined> => {
+    if (isKeptBy(error) || await isStoodDownBy($, { root, branch }, error)) return undefined
+    throw error
+  }
+  if (!pane && stored?.relayRev !== undefined) {
+    const checked = await transact($, root, branch, async tx => ({ refusal: await recheckPost(await tx.load()) })).catch(failedPost)
+    if (!checked) return changed
+    refusal = checked.refusal
+    if (refusal !== undefined) return refusal
+    driver = await claimDriver($, root, branch, { postWaiver: 'shared' })
+    if (!driver) {
+      return `/${COMMAND}: ${heldNoteOf() ?? 'shared ownership could not be confirmed'}. Wait for ownership and retry. No post waiver was recorded.`
+    }
+  }
+  const releaseWrite = expected || pane ? await reserveRunWrite() : undefined
+  const resumeTarget = pane ? expected?.resumeTarget : undefined
+  const savePost = () => upsertRecord($, root, branch, async one => {
+    refusal = await recheckPost(one)
+    if (refusal !== undefined) return undefined
     const base =
       one === undefined || one.phase === 'archived'
         ? {
@@ -1556,27 +1641,50 @@ const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTa
           }),
         }
         : one
-    return { ...base, waivers: [...base.waivers, { scope: 'post' as const, head: at, reason, by: origin, at: now }] }
-  }, { isPure: !pane })
-  if (pane) {
-    if (!waived) return refusal ?? stalePane
-    const pending = await paneConfirmation($, pane, waived, run)
-    if (pending) return pending
-    pane.accepted = true
-    if (!isOurs) await take()
-  }
-  // The review the waiver settles stops collecting, as a pre waiver ends a pre run (R62).
-  const resumeTarget = pane && isOurs ? run.resumeTarget : undefined
-  if (isOurs && run.lifecycle === 'post') {
-    const ended = await finish($, run.id, 'waived', `Waived: ${reason}`, false, !!resumeTarget, pane)
-    if (pane && !ended) return `/${COMMAND} waived post-PR review for ${branch}. The run changed; check /${COMMAND} status.`
+    const waiver = { scope: 'post' as const, prAtIssue: pr?.number ?? base.pr ?? null, head: at, reason, by: origin, at: now }
+    return { ...base, waivers: [...base.waivers, waiver] }
+  }).catch(failedPost)
+  try {
+    const written = await savePost()
+    if (!written) return refusal ?? changed
+    const saved = await loadRecord($, root, branch)
+    if (written.relayRev !== undefined || stored?.relayRev !== undefined || saved?.relayRev !== undefined) {
+      if (!saved || saved.lifecycleId !== written.lifecycleId || saved.generation !== written.generation || saved.pr !== written.pr ||
+          saved.phase === 'archived') return `/${COMMAND}: the review changed before confirmation. Check /${COMMAND} status.`
+      const waiver = saved.waivers[written.waivers.length - 1]
+      if (saved.relayRev === undefined || waiver?.scope !== 'post' || waiver.prAtIssue !== (pr?.number ?? written.pr ?? null) ||
+          waiver.at !== now || waiver.head !== at || waiver.by !== origin || waiver.reason !== reason || !(await acknowledgedPost($, saved, waiver))) {
+        const message = `Waiver pending relay confirmation. Check /${COMMAND} status after reconnecting, then resume the review.`
+        if (expected) {
+          const stopped = await patch($, expected.id, one => ({
+            ...one, status: 'stopped', phase: 'done', message, pending: [], activity: '', outbox: undefined,
+            steps: one.steps.map(step => step.state === 'running' ? { ...step, state: 'skipped' } : step),
+          }), releaseWrite)
+          if (stopped) {
+            dropQueued(stopped)
+            setLive(false)
+            $.ui.status(undefined)
+          }
+        }
+        return message
+      }
+    }
+    if (pane) pane.accepted = true
+    if (!driver && (!pane || !expected)) driver = await claimDriver($, root, branch, { postWaiver: 'local' })
+    // The review the waiver settles stops collecting, as a pre waiver ends a pre run (R62).
+    if (expected) {
+      const ended = await finish($, expected.id, 'waived', `Waived: ${reason}`, false, !!resumeTarget, driver ?? {}, releaseWrite, pane)
+      if (pane && !ended) return `/${COMMAND} waived post-PR review for ${branch}. The run changed; check /${COMMAND} status.`
+    }
+  } finally {
+    releaseWrite?.()
   }
   const after = await loadRecord($, root, branch)
   const standing = after !== undefined && pr !== undefined ? await gatherStanding($, after, pr) : undefined
   const method = (await configFor($, root, pr?.baseRefName ?? after?.base ?? '')).config.mergeMethod
   // A reset while the standing was gathered supersedes this note (gate G7-3).
   const isSuperseded = after !== undefined && pr !== undefined && !(await isStillCurrent($, after))
-  if (isSuperseded && resumeTarget?.isShared) await releaseLease($, root, branch)
+  if (isSuperseded && resumeTarget?.isShared) await releaseLease($, root, branch, pane?.lease)
   if (!isSuperseded) {
     const key = { root, branch, paneRecord: pane?.record, paneLease: pane?.lease, resumeTarget }
     await tellAgent($, key, `waived post-PR review of ${pr === undefined ? branch : `PR #${pr.number}`} at ${at.slice(0, 7)}: ${reason}`,
@@ -1692,7 +1800,7 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'pr-gate',
-      description: 'Run review under one budget. Pane waivers need a reason. Shared resume #N waits for ownership and a confirmed heartbeat. The relay index can lag.',
+      description: 'Run review under one budget. Waive post waits for classification and ownership. Shared resume #N needs a confirmed heartbeat. The relay index can lag.',
       argumentHint: '[base] | status|log [#41 | --branch feature/a] | stop | resume [#41 | base] | waive pre|post|[<branch>:]<id> <reason> | allow <n> <reason> | reset',
       immediate: true,
     })
