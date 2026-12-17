@@ -20,6 +20,8 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Capy UI fixtures
+        run: node --test capy-pr-gate/test/*.test.mjs
       - run: npm i -g @anthropic-ai/claude-code@2.1.301
       - name: Lint
         run: npm run lint

@@ -1,0 +1,11 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "capy-pr-gate",
+  "version": "0.1.0",
+  "description": "Find linked threads and pull requests by repository and inspect PR-gate coverage. Read-only; no live gate feed.",
+  "extensions": {
+    "ai.capy": {
+      "ui": "./ui.tsx"
+    }
+  }
+}
