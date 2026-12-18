@@ -722,9 +722,18 @@ export async function confirmMergePost($: Engine, rec: LifecycleRecord, pr: numb
     if ('local' in relay) return receipt?.conflict ? 'conflict' : 'missing'
     const authority = postAuthority(relay)
     const prior = receipt?.authority === authority ? receipt.posts : []
+    const checkTarget = async (): Promise<PostProof> => {
+      if (rec.pr !== undefined) return 'confirmed'
+      const target = await relayCall($, relay, keyPath(origin.slug, `#${pr}`), { op: 'read' })
+      if (!unchanged(await loadRecord($, root, branch))) return 'conflict'
+      return 'status' in target && target.status === 200 && target.json.rev === 0 && target.json.record === null ? 'confirmed' : 'missing'
+    }
     const answer = await relayCall($, relay, keyPath(origin.slug, key), { op: 'read' })
     if (!unchanged(await loadRecord($, root, branch))) return 'conflict'
-    if ('down' in answer) return receipt?.conflict ? 'conflict' : posts.some(id => prior.includes(id)) ? 'confirmed' : 'missing'
+    if ('down' in answer) {
+      if (receipt?.conflict) return 'conflict'
+      return posts.some(id => prior.includes(id)) ? checkTarget() : 'missing'
+    }
     const remember = async (posts: string[], proof: PostProof): Promise<PostProof> => {
       const conflict = proof === 'conflict'
       if (conflict || receipt || posts.length > 0) await $.store.set(postKey(rec), { authority, scope, rev: relayRev, key, posts, conflict })
@@ -748,7 +757,8 @@ export async function confirmMergePost($: Engine, rec: LifecycleRecord, pr: numb
     const confirmed = posts.some(id => accepted.has(id))
     const stale = !confirmed && rev > relayRev && rec.phase === 'ready' &&
       (remote.phase !== 'ready' || remote.head !== head || mergeHolds(remote).length > 0)
-    return remember(rev === relayRev ? [...accepted] : prior.filter(id => accepted.has(id)), confirmed ? 'confirmed' : stale ? 'conflict' : 'missing')
+    const proof = await remember(rev === relayRev ? [...accepted] : prior.filter(id => accepted.has(id)), confirmed ? 'confirmed' : stale ? 'conflict' : 'missing')
+    return proof === 'confirmed' ? checkTarget() : proof
   })
 }
 

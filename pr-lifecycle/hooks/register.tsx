@@ -847,6 +847,10 @@ const judgeMerge = async ($: Engine, action: PrAction): Promise<string | undefin
   const ready = rec !== undefined && rec.phase === 'ready' && isOnBase && rec.head === pr.headRefOid && mergeHolds(rec).length === 0
   // Whichever lets it through, CI on the head must be green too (R1-9); a waiver does not release a required check (R86).
   if (isWaived && securityHolds(rec).length === 0) {
+    const sharedBranch = rec.relayRev !== undefined && rec.pr === undefined
+    if (sharedBranch && (!Number.isSafeInteger(pr.number) || pr.number < 1 || (action.number !== undefined && action.number !== pr.number))) {
+      return `pr-gate: ${action.via} is held: gh could not confirm the target PR number for the shared branch waiver. Check the PR number and retry.`
+    }
     const proof = await confirmMergePost($, rec, pr.number, pr.headRefOid)
     if (proof === 'confirmed') return standing === undefined ? undefined : ciHold(action, pr, standing)
     if (proof === 'conflict' || !ready) {
@@ -855,7 +859,9 @@ const judgeMerge = async ($: Engine, action: PrAction): Promise<string | undefin
         `pr-gate: ${action.via} is held: the shared store could not confirm the post waiver for PR #${pr.number} at ${pr.headRefOid.slice(0, 7)}.`,
         legacy
           ? `Do not merge another way. The old waiver lacks its original PR information. Ask the person to reissue /${COMMAND} waive post <reason> or finish the review.`
-          : 'Do not merge another way. Check the shared store and retry after the waiver is confirmed or the review is complete.',
+          : sharedBranch
+            ? 'Do not merge another way. A shared branch waiver needs a live check that the PR record is empty. Retry online or finish the PR review.'
+            : 'Do not merge another way. Check the shared store and retry after the waiver is confirmed or the review is complete.',
       ].join('\n')
     }
     if (standing && standing.setAside.length > 0) {
