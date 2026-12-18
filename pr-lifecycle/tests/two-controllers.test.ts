@@ -151,6 +151,54 @@ const recordIn = (c: Checkout, branch = PR_BRANCH): LifecycleRecord => c.store.g
 const findingIn = (c: Checkout): Finding | undefined => recordIn(c).findings.find(one => one.id === HELD.id)
 const filingOf = (fake: FakeRelay, rec: LifecycleRecord) => fake.objects.get(PR_OBJECT)?.filings[`${rec.lifecycleId ?? ''}:${HELD.id}:1`]
 
+for (const timing of ['after the waiver', 'after the issuance read but before the save']) {
+  test(`R121: adoption in a second checkout ${timing} blocks the first checkout online and offline`, async ($, on) => {
+    const two = twoWorlds(on)
+    const { w, fake, a, b, seen, after } = two
+    const merge = { tool: 'Bash' as const, command: 'gh pr merge 1 --merge' }
+    w.gh.hasPr = true
+    w.gh.mergeAnswer = 'fail'
+    expect((await $.tool.call(merge)).deny).toBeDefined()
+    let adopted = ''
+    let heldByB: string | undefined
+    const adopt = async () => {
+      await handOver($, two)
+      adopted = (await say($, 'start dev')).text
+      if (timing === 'after the waiver') await w.clock.advance(2000)
+      heldByB = (await $.tool.call(merge)).deny
+      w.store = a.store
+      w.git.toplevel = a.root
+      w.clearState()
+      w.sessionId = a.sessionId
+    }
+    if (timing !== 'after the waiver') after.fn = async one => {
+      if (one.by !== a.sessionId || one.op !== 'read' || one.at !== '#') return
+      after.fn = undefined
+      await adopt()
+    }
+    expect((await say($, 'waive post checked')).text).toContain('waived post-PR review')
+    expect(fake.objects.get(OBJECT)?.record).toMatchObject({ waivers: [{ scope: 'post', prAtIssue: 1 }] })
+    expect(recordIn(a, BRANCH).relayKey).toBe('@feat/x')
+    if (timing === 'after the waiver') await adopt()
+    expect(adopted).toContain('adopted into post-PR review')
+    expect(heldByB).toContain('post-PR round 1 owed')
+    const target = structuredClone(fake.objects.get(`${SLUG}#1`))
+    expect(target?.record).toMatchObject({ phase: 'post', pr: 1, waivers: [], findings: [] })
+    if (timing === 'after the waiver') expect(target?.lease?.holder).toBe(b.sessionId)
+    expect(recordIn(b, BRANCH).lifecycleId).not.toBe(recordIn(a, BRANCH).lifecycleId)
+    const from = seen.length
+    const held = []
+    for (const offline of [true, false, true]) {
+      fake.down = offline
+      held.push((await $.tool.call(merge)).deny?.includes('confirm') ?? false)
+    }
+    expect(w.opened).toEqual([])
+    expect(held).toEqual([true, true, true])
+    expect(opsOf(seen.slice(from))).toEqual(['read@=200', 'read#=200'])
+    expect(fake.objects.get(`${SLUG}#1`)).toEqual(target)
+  })
+}
+
 async function stoppedPR($: Dispatch, on: Parameters<typeof world>[0], interactive = true) {
   const two = twoWorlds(on)
   const { w, a, b } = two

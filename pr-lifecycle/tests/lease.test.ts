@@ -1016,6 +1016,8 @@ test('R120: a waiver-only shared record remembers the PR observed at issuance wi
   fake.down = true
   expect((await $.tool.call({ tool: 'Bash', command: 'gh pr merge 2' })).deny).toContain('confirm')
   w.gh.pr = 1
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = false
   expect((await $.tool.call(merge)).deny).toBeUndefined()
   expect(w.opened).toEqual([merge.command, merge.command])
 })
@@ -1044,10 +1046,132 @@ test('R120: a post issued before a PR exists keeps its head coverage without inf
   expect((await $.tool.call(merge)).deny).toBeUndefined()
   expect(fake.objects.get(OBJECT)?.record).toMatchObject({ waivers: [{ scope: 'post', prAtIssue: null }] })
   fake.down = true
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  fake.down = false
   expect((await $.tool.call(merge)).deny).toBeUndefined()
   w.gh.prHead = 'c'.repeat(40)
   expect((await $.tool.call(merge)).deny).toBeDefined()
   expect(w.opened).toEqual([merge.command, merge.command])
+})
+
+for (const prAtIssue of [1, null]) {
+  test(`R121: an exact branch receipt (PR at issue: ${prAtIssue}) can survive a branch-only outage, not a refusal or occupied PR`, async ($, on) => {
+    const { w, fake, seen, mirror, after } = await mergeWorld(on, { pr: undefined, phase: 'pre', waivers: [{ ...post, prAtIssue }] })
+    const send = fake.fetch
+    const start = seen.length
+    let status = 503
+    fake.fetch = async (url, init) => url === `${URL_}${PATH}`
+      ? { status, ok: false, headers: {}, text: '{}' }
+      : send(url, init)
+    expect((await $.tool.call(merge)).deny).toBeUndefined()
+    expect(opsOf(seen.slice(start))).toEqual(['read#'])
+    const saved = mirror()
+    after.fn = async one => {
+      if (one.op === 'read' && one.at === '#') w.store.set(KEY, { ...saved, findings: security })
+    }
+    expect((await $.tool.call(merge)).deny).toContain('confirm')
+    expect(mirror().findings).toEqual(security)
+    after.fn = undefined
+    w.store.set(KEY, { ...saved, waivers: [{ ...post, prAtIssue, reason: 'changed' }] })
+    expect((await $.tool.call(merge)).deny).toContain('confirm')
+    w.store.set(KEY, saved)
+    status = 403
+    expect((await $.tool.call(merge)).deny).toContain('confirm')
+    status = 503
+    expect((await $.tool.call(merge)).deny).toContain('confirm')
+    const unavailable = fake.fetch
+    fake.fetch = send
+    expect((await $.tool.call(merge)).deny).toBeUndefined()
+    fake.fetch = unavailable
+    const record = { ...seed(), slug: SLUG, pr: 1, phase: 'post' }
+    expect(await asAdam(fake, PR_PATH, { op: 'commit', rev: 0, record })).toBe(200)
+    expect((await $.tool.call(merge)).deny).toContain('confirm')
+    expect(opsOf(seen.slice(start))).toEqual(['read#', 'read#', 'read@', 'read#', 'read#'])
+    expect(w.opened).toEqual([merge.command, merge.command])
+  })
+
+  test(`R121: a shared branch post (PR at issue: ${prAtIssue}) needs a live empty PR read every time, without replaying pending changes`, async ($, on) => {
+    const { w, engine, fake, seen, mirror } = await mergeWorld(on, { pr: undefined, phase: 'pre', waivers: [{ ...post, prAtIssue }] })
+    fake.down = true
+    await updateRecord(engine, '/repo', 'feat/x', grant('unrelated'))
+    const before = mirror()
+    expect(w.store.get(`${KEY}:relay-pending`)).toBe(true)
+    expect((await $.tool.call(merge)).deny).toContain('confirm')
+    fake.down = false
+    const start = seen.length
+    expect((await $.tool.call(merge)).deny).toBeUndefined()
+    expect(opsOf(seen.slice(start))).toEqual(['read@', 'read#'])
+    const send = fake.fetch
+    for (const [status, body] of [
+      [503, {}], [403, {}], [404, { rev: 0, record: null }], [200, {}], [200, { rev: 0 }], [200, { record: null }],
+      [200, { rev: '0', record: null }], [200, { rev: 1, record: null }], [200, { rev: 0, record: {} }],
+      [200, { rev: 1, record: { ...before, pr: 1 } }],
+    ] as const) {
+      fake.fetch = async (url, init) => url === `${URL_}${PR_PATH}`
+        ? { status, ok: status === 200, headers: {}, text: JSON.stringify(body) }
+        : send(url, init)
+      expect((await $.tool.call(merge)).deny).toContain('confirm')
+    }
+    fake.fetch = send
+    expect((await $.tool.call(merge)).deny).toBeUndefined()
+    expect(w.opened).toEqual([merge.command, merge.command])
+    expect(seen.slice(start).every(one => one.op === 'read')).toBe(true)
+    expect(mirror()).toEqual(before)
+    expect(w.store.get(`${KEY}:relay-pending`)).toBe(true)
+    expect(fake.objects.get(OBJECT)).toMatchObject({ rev: 1, record: { grants: [] } })
+    expect(fake.objects.has(PR_OBJECT)).toBe(false)
+  })
+}
+
+test('R121: a PR adopted during the branch read supersedes a previous empty answer even for an unnamed waiver', async ($, on) => {
+  const { w, fake, after, seen } = await mergeWorld(on, { pr: undefined, phase: 'pre', waivers: [{ ...post, prAtIssue: null }] })
+  w.gh.pr = 2
+  const target = { tool: 'Bash' as const, command: 'gh pr merge 2' }
+  expect((await $.tool.call(target)).deny).toBeUndefined()
+  const start = seen.length
+  after.fn = async one => {
+    if (one.op !== 'read' || one.at !== '@') return
+    after.fn = undefined
+    const record = { ...seed(), slug: SLUG, pr: 2, phase: 'post' }
+    expect(await asAdam(fake, `/v1/${SLUG}/2`, { op: 'commit', rev: 0, record })).toBe(200)
+  }
+  expect((await $.tool.call(target)).deny).toContain('confirm')
+  expect(opsOf(seen.slice(start))).toEqual(['read@', 'read#'])
+  expect(w.opened).toEqual([target.command])
+})
+
+test('R121: the mirror must still match when the target PR read returns', async ($, on) => {
+  const { w, after, mirror } = await mergeWorld(on, { pr: undefined, phase: 'pre', waivers: [post] })
+  after.fn = async one => {
+    if (one.op === 'read' && one.at === '#') w.store.set(KEY, { ...mirror(), findings: security })
+  }
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  expect(mirror().findings).toEqual(security)
+  expect(w.opened).toEqual([])
+})
+
+test('R121: an unknown-at-issuance branch waiver needs an unambiguous target PR number', async ($, on) => {
+  const { w } = await mergeWorld(on, { pr: undefined, phase: 'pre', waivers: [{ ...post, prAtIssue: null }] })
+  for (const pr of [0, 1.5, 2]) {
+    w.gh.pr = pr
+    expect((await $.tool.call(merge)).deny).toBeDefined()
+  }
+  expect(w.opened).toEqual([])
+})
+
+test('R121: an empty target does not replace exact branch proof, change R80 head coverage or release required CI', async ($, on) => {
+  const { w, fake, mirror } = await mergeWorld(on, { pr: undefined, phase: 'pre', head: 'c'.repeat(40), waivers: [post] })
+  w.gh.required = ['build']
+  const green = { name: 'build', status: 'completed', conclusion: 'success' }
+  w.gh.checks = [green, { name: 'optional', status: 'completed', conclusion: 'failure' }]
+  expect((await $.tool.call(merge)).deny).toBeUndefined()
+  w.gh.checks = [{ ...green, conclusion: 'failure' }]
+  expect((await $.tool.call(merge)).deny).toContain('build')
+  w.gh.checks = [green]
+  const record = { ...mirror(), waivers: [] }
+  expect(await asAdam(fake, PATH, { op: 'commit', rev: 1, record })).toBe(200)
+  expect((await $.tool.call(merge)).deny).toContain('confirm')
+  expect(w.opened).toEqual([merge.command])
 })
 
 test('R120: an older shared branch waiver without issuance evidence is not proof that its PR was unknown', async ($, on) => {
