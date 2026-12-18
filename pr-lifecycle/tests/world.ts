@@ -10,6 +10,7 @@ export const TRAILER = 'PR_GATE_RESULT'
 export type World = {
   /** Each sub-agent spawned: its prompt, its description, and the Claude model it was given (absent: the session's own). */
   spawned: { prompt: string; description?: string; model?: string }[]
+  onSpawn?: (description?: string) => Promise<void>
   prompts: string[]
   opened: string[]
   git: {
@@ -254,6 +255,7 @@ export type World = {
   afterRead?: (key: string, n: number) => void
   /** Awaited before each store read, with its key: a test holds a step at a read until it lets it go. */
   beforeRead?: (key: string) => void | Promise<void>
+  afterSet?: (key: string) => Promise<void>
   /**
    * Called before each store write with its key, the new value and the value it replaces: true fails the write and stores nothing.
    * A test makes it one-shot itself, since a failure on every write to a key would hide which write mattered (PR #30 review G1-2).
@@ -380,9 +382,10 @@ export function world(on: On): World {
     w.afterRead?.(e.key, n)
     return { value }
   })
-  on('store.set', (_$, e) => {
+  on('store.set', async (_$, e) => {
     if (w.failSet?.(e.key, e.value, w.store.get(e.key)) === true) throw new Error('store write failed')
     w.store.set(e.key, e.value)
+    if (w.afterSet) await w.afterSet(e.key)
     return { value: undefined }
   })
   on('store.delete', (_$, e) => {
@@ -498,6 +501,7 @@ export function world(on: On): World {
         if (how === 'garbage') return out('<html>proxy error</html>')
         return out(JSON.stringify({ contexts: ['legacy'], checks: [] }))
       }
+      if (args.startsWith('pr list ')) return out(JSON.stringify(w.gh.hasPr && w.gh.state === 'OPEN' ? [{ number: w.gh.pr }] : []))
       if (args.startsWith('pr view')) {
         await w.gh.onPrView?.()
         if (w.gh.isHeadReadBroken === true && /--json headRefOid(,baseRefName)?$/.test(args)) throw new Error('spawn failed')
@@ -764,10 +768,12 @@ export function world(on: On): World {
       keys: async () => [...w.store.keys()],
     },
   } as never
-  on('agent.spawn', (_$, e) => {
+  on('agent.spawn', async (_$, e) => {
     w.git.paths?.push(`${e.cwd}: spawn`)
     w.spawned.push({ prompt: e.prompt, description: e.description, ...(e.model === undefined ? {} : { model: e.model }) })
-    return { model: 'test', agentId: `agent-${w.spawned.length}` }
+    const agentId = `agent-${w.spawned.length}`
+    if (w.onSpawn) await w.onSpawn(e.description)
+    return { model: 'test', agentId }
   })
   on('prompt.submit', (_$, e) => {
     w.prompts.push(e.text)

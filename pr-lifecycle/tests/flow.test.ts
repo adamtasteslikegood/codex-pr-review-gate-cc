@@ -2656,10 +2656,10 @@ test('R59: with no commit after the fix, the fix-review verify stands and R1-1 i
 
 // ------------------------------------------------------------- task 14 (the pane)
 
-const mountPane = ($: Parameters<TestBody>[0]) =>
+const mountPane = ($: Parameters<TestBody>[0], surface: 'terminal' | 'desktop' = 'terminal') =>
   $.ui.mount({
     plugin: 'pr-lifecycle',
-    surface: 'terminal',
+    surface,
     component: 'Pane',
     requestId: 'pr-lifecycle',
     props: {
@@ -2688,6 +2688,538 @@ const paneFinding = (id: string, change: Partial<Finding>): Finding => ({
 const codexSaid = (status: 'rebutted' | 'open'): FindingEvent => ({ round: 2, status, note: 'checked', by: 'codex', at: 1 })
 const agentRebutted: FindingEvent = { round: 2, status: 'rebutted', note: 'not reachable', by: 'agent', at: 1 }
 const agentAcked: FindingEvent = { ...agentRebutted, note: 'No change requested', answer: 'acknowledged' }
+
+for (const scope of ['pre', 'post'] as const) {
+  for (const via of ['composer', 'terminal', 'desktop'] as const) {
+    test(`pane parity: ${via} waives ${scope} with one reason, audit and message`, async ($, on) => {
+      const w = world(on)
+      if (scope === 'pre') await $.tool.call(createPr)
+      else await toPost($, w)
+      await w.clock.advance(1000)
+      const prompts = w.prompts.length
+      const args = `waive ${scope} checked separately`
+      if (via === 'composer') expect((await say($, args)).text).toContain(`waived ${scope}-PR`)
+      else {
+        const ui = await mountPane($, via)
+        expect(await ui.find({ key: `waive-${scope}` })).toMatchObject({ props: { label: `Waive ${scope}` } })
+        expect(await ui.findAll({ key: scope === 'pre' ? 'waive-post' : 'waive-pre' })).toHaveLength(0)
+        await ui.press({ key: `waive-${scope}` })
+        const target = scope === 'pre' ? 'me/repo feat/x' : 'me/repo #1'
+        expect(await ui.find({ type: 'Text', text: `Waive ${scope} for ${target} at aaaaaaa?` })).toBeDefined()
+        await ui.input({ key: 'reason', text: ' checked separately ' })
+        expect(w.toasts.at(-1)).toContain(`waived ${scope}-PR`)
+        await ui.unmount()
+      }
+      await w.clock.advance(2000)
+      const rec = await recordOf(w)
+      expect(rec.waivers).toEqual([{
+        scope, reason: 'checked separately', by: via === 'composer' ? via : 'pane', at: 2000,
+        head: w.git.head, ...(scope === 'pre' ? { base: 'dev' } : { prAtIssue: 1 }),
+      }])
+      const audits = rec.log?.filter(one => one.kind === 'person') ?? []
+      expect(audits).toHaveLength(1)
+      expect(audits[0]?.text).toContain(`/pr-gate ${args} → waived ${scope}-PR review`)
+      expect(w.prompts.slice(prompts)).toHaveLength(1)
+      expect(w.prompts.at(-1)).toContain(scope === 'pre' ? 'the person waived the pre-PR review' : 'the person waived post-PR review')
+      expect(w.run?.status).toBe('waived')
+    })
+  }
+
+  test(`pane ${scope}: cancel, whitespace and a late security hold have no side effects`, async ($, on) => {
+    const w = world(on)
+    if (scope === 'pre') await $.tool.call(createPr)
+    else await toPost($, w)
+    await w.clock.advance(1000)
+    const ui = await mountPane($)
+    const snapshot = () => JSON.stringify([[...w.store], w.run, w.prompts])
+    const before = snapshot()
+    await ui.press({ key: `waive-${scope}` })
+    await ui.press({ key: 'cancel' })
+    expect(await ui.findAll({ key: 'reason' })).toHaveLength(0)
+    await ui.press({ key: `waive-${scope}` })
+    await ui.input({ key: 'reason', text: '   ' })
+    expect(w.toasts.at(-1)).toContain('reason')
+    expect(snapshot()).toBe(before)
+    w.store.set(KEY, { ...await recordOf(w), findings: [paneFinding('S1', { severity: 'P1', isSecurity: true })] })
+    const held = snapshot()
+    await ui.input({ key: 'reason', text: 'already reviewed' })
+    await w.clock.advance(1000)
+    expect(w.toasts.at(-1)).toContain('S1 is a security P1')
+    expect(snapshot()).toBe(held)
+    await ui.unmount()
+  })
+}
+
+for (const change of ['repository', 'branch', 'head', 'lifecycle', 'phase', 'owner', 'PR', 'closed', 'fork', 'push', 'retarget', 'missing', 'during lookup']) {
+  test(`pane post refuses a changed ${change} without writing or prompting`, async ($, on) => {
+    const w = world(on)
+    await toPost($, w)
+    await w.clock.advance(1000)
+    const ui = await mountPane($)
+    await ui.press({ key: 'waive-post' })
+    const rec = await recordOf(w)
+    const replace = () => w.store.set(KEY, { ...rec, lifecycleId: 'L2' })
+    if (change === 'repository') w.git.origin = 'https://github.com/else/repo.git'
+    if (change === 'branch') w.git.branch = 'other'
+    if (change === 'head') w.git.head = 'moved'
+    if (change === 'lifecycle') replace()
+    if (change === 'phase') w.store.set(KEY, { ...rec, phase: 'ready' })
+    if (change === 'owner') w.store.set(`${KEY}:owner`, { sessionId: 'elsewhere', beatAt: 2000 })
+    if (change === 'PR') w.gh.pr = 42
+    if (change === 'closed') w.gh.state = 'CLOSED'
+    if (change === 'fork') w.gh.forkOwner = 'fork'
+    if (change === 'push') w.gh.prHead = 'moved'
+    if (change === 'retarget') w.gh.base = 'main'
+    if (change === 'missing') w.gh.hasPr = false
+    if (change === 'during lookup') w.gh.onPrView = async () => { replace() }
+    const before = JSON.stringify([[...w.store], w.run, w.prompts])
+    await ui.input({ key: 'reason', text: 'checked' })
+    await w.clock.advance(1000)
+    expect(w.toasts.at(-1)).toContain('Not applied')
+    if (change === 'during lookup') {
+      expect(await recordOf(w)).toEqual({ ...rec, lifecycleId: 'L2' })
+      w.store.set(KEY, rec)
+    }
+    expect(JSON.stringify([[...w.store], w.run, w.prompts])).toBe(before)
+    await ui.unmount()
+  })
+}
+
+test('pane pre does not waive a PR that has opened elsewhere', async ($, on) => {
+  const w = world(on)
+  await $.tool.call(createPr)
+  await w.clock.advance(1000)
+  const ui = await mountPane($)
+  await ui.press({ key: 'waive-pre' })
+  w.gh.hasPr = true
+  const before = JSON.stringify([...w.store])
+  await ui.input({ key: 'reason', text: 'checked' })
+  await w.clock.advance(1000)
+  expect(w.toasts.at(-1)).toContain('already open')
+  expect(JSON.stringify([...w.store])).toBe(before)
+  expect(w.prompts).toEqual([])
+  await ui.unmount()
+})
+
+test('pane Stop leaves stopped steps, not an error', async ($, on) => {
+  const w = world(on)
+  await $.tool.call(createPr)
+  const ui = await mountPane($)
+  await ui.press({ key: 'stop' })
+  expect(await ui.find({ type: 'Text', text: 'STOPPED' })).toMatchObject({ props: { color: 'warning' } })
+  expect(w.run?.steps.some(one => one.state === 'failed')).toBe(false)
+  expect(w.toasts.at(-1)).toContain('/pr-gate stopped')
+  await ui.unmount()
+})
+
+for (const action of ['stop', 'waive-post']) {
+  test(`pane ${action} rechecks the lifecycle under the record lock`, async ($, on) => {
+    const w = world(on)
+    let replace = false
+    let replacement: LifecycleRecord | undefined
+    on('state.get', RUN, (_$, e, next) => {
+      if (replace) {
+        replace = false
+        w.store.set(KEY, replacement)
+      }
+      return next(e)
+    })
+    await toPost($, w)
+    await w.clock.advance(1000)
+    const ui = await mountPane($)
+    const original = await recordOf(w)
+    replacement = { ...original, lifecycleId: 'replacement' }
+    w.gh.onPrView = async () => { replace = true }
+    const before = JSON.stringify([w.run, w.prompts, w.stored(`${KEY}:owner`)])
+    await ui.press({ key: action })
+    if (action !== 'stop') await ui.input({ key: 'reason', text: 'checked' })
+    await w.clock.advance(1000)
+    expect(w.toasts.at(-1)).toContain('Not applied')
+    expect(await recordOf(w)).toEqual(replacement)
+    expect(JSON.stringify([w.run, w.prompts, w.stored(`${KEY}:owner`)])).toBe(before)
+    await ui.unmount()
+  })
+}
+
+test('pane post does not send its queued instruction to a replacement review', async ($, on) => {
+  const w = world(on)
+  await toPost($, w)
+  await w.clock.advance(1000)
+  const ui = await mountPane($)
+  const before = w.prompts.length
+  await ui.press({ key: 'waive-post' })
+  await ui.input({ key: 'reason', text: 'checked' })
+  const rec = await recordOf(w)
+  expect(rec.waivers).toHaveLength(1)
+  const replacement = { ...rec, lifecycleId: 'L2', waivers: [] }
+  w.store.set(KEY, replacement)
+  await w.clock.advance(1000)
+  expect(w.prompts).toHaveLength(before)
+  expect(await recordOf(w)).toEqual(replacement)
+  await ui.unmount()
+})
+
+test('pane post drops its queued instruction before checking a replacement owner', async ($, on) => {
+  const w = world(on)
+  await toPost($, w)
+  await w.clock.advance(1000)
+  const ui = await mountPane($)
+  await ui.press({ key: 'waive-post' })
+  await ui.input({ key: 'reason', text: 'checked' })
+  const rec = await recordOf(w)
+  expect(rec.waivers).toHaveLength(1)
+  w.store.set(KEY, { ...rec, lifecycleId: 'L2', waivers: [], log: [] })
+  w.store.set(`${KEY}:owner`, { sessionId: 'session-2', beatAt: 2000 })
+  const before = JSON.stringify([[...w.store], w.run, w.prompts])
+  await w.clock.advance(1000)
+  expect(JSON.stringify([[...w.store], w.run, w.prompts])).toBe(before)
+  await ui.unmount()
+})
+
+for (const scope of ['pre', 'post']) {
+  test(`pane ${scope} waits for classification of a completed review before accepting a blanket waiver`, async ($, on) => {
+    const w = world(on)
+    w.git.numstat = '10\t2\tsrc/auth/login.ts'
+    if (scope === 'post') {
+      w.git.roster = '{"checks":[],"waitCapMinutes":1}'
+      w.gh.hasPr = true
+      await say($, 'start dev')
+      await w.clock.advance(90_000)
+    } else {
+      await $.tool.call(createPr)
+      await w.clock.advance(1000)
+    }
+    expect(w.run?.pending.map(one => one.role)).toEqual(['review', 'challenge'])
+    const ui = await mountPane($)
+    await ui.press({ key: `waive-${scope}` })
+    await done($, turn(review('r1-review', 'FAIL', [{ ...P1, title: 'SQL injection' }]), 'agent-1'))
+    expect(w.run?.pending[0]?.answer).toContain('SQL injection')
+    expect(w.run?.findings).toHaveLength(0)
+    const before = JSON.stringify([[...w.store], w.run, w.prompts])
+    await ui.input({ key: 'reason', text: 'checked' })
+    expect(w.toasts.at(-1)).toContain('classified')
+    expect(JSON.stringify([[...w.store], w.run, w.prompts])).toBe(before)
+    await done($, turn(review('r1-challenge', 'PASS'), 'agent-2'))
+    await ui.press({ key: `waive-${scope}` })
+    await ui.input({ key: 'reason', text: 'checked' })
+    expect(w.toasts.at(-1)).toContain('R1-1 is a security P1')
+    expect((await recordOf(w)).waivers).toEqual([])
+    await ui.unmount()
+  })
+}
+
+test('pane post refuses a security P1 still in main-agent triage', async ($, on) => {
+  const w = world(on)
+  await toTriage($, w)
+  await w.clock.advance(1000)
+  expect(w.run?.findings[0]).toMatchObject({ id: 'G2-1', isSecurity: true })
+  expect((await recordOf(w)).findings).toHaveLength(0)
+  const before = JSON.stringify([[...w.store], w.run, w.prompts])
+  const ui = await mountPane($)
+  await ui.press({ key: 'waive-post' })
+  await ui.input({ key: 'reason', text: 'reviewed elsewhere' })
+  await w.clock.advance(1000)
+  expect(w.toasts.at(-1)).toContain('G2-1 is a security P1')
+  expect(JSON.stringify([[...w.store], w.run, w.prompts])).toBe(before)
+  await ui.unmount()
+})
+
+test('pane Stop cannot follow a phase change during the ownership check', async ($, on) => {
+  const w = world(on)
+  let changed: Run | undefined
+  on('state.get', RUN, (_$, e, next) => changed ? { value: { value: changed } } as never : next(e))
+  await $.tool.call(createPr)
+  await w.clock.advance(1000)
+  const ui = await mountPane($)
+  const prior = await runOf(w)
+  w.beforeRead = key => {
+    if (key === `${KEY}:owner`) changed = { ...prior, phase: 'fix' }
+  }
+  const before = JSON.stringify([...w.store])
+  await ui.press({ key: 'stop' })
+  expect(changed).toMatchObject({ phase: 'fix' })
+  expect(w.toasts.at(-1)).toContain('Not applied')
+  expect(JSON.stringify([...w.store])).toBe(before)
+  expect(w.prompts).toEqual([])
+  await ui.unmount()
+})
+
+for (const action of ['stop', 'waive-post']) {
+  test(`pane ${action} rejects a cached collect revision when a poll reaches triage during PR lookup`, async ($, on) => {
+    let snapshot: unknown
+    let replay = false
+    on('state.set', RUN, (_$, e, next) => {
+      replay = false
+      return next(e)
+    })
+    const w = world(on)
+    on('state.get', RUN, async (_$, e, next) => {
+      if (replay) return snapshot as never
+      const read = await next(e)
+      if (w.run?.phase === 'collect') snapshot = read
+      return read
+    })
+    w.git.roster = roster
+    await toPost($, w)
+    w.gh.comments = [inline(11, '**P1** SQL injection', w.gh.prHead)]
+    w.gh.reviews = covers(w.gh.prHead)
+    const ui = await mountPane($)
+    if (action === 'waive-post') await ui.press({ key: action })
+    let release!: () => void
+    let reading!: () => void
+    const resume = new Promise<void>(resolve => { release = resolve })
+    const waiting = new Promise<void>(resolve => { reading = resolve })
+    w.gh.onPrView = async () => {
+      w.gh.onPrView = undefined
+      reading()
+      await resume
+    }
+    const clicked = action === 'stop' ? ui.press({ key: action }) : ui.input({ key: 'reason', text: 'checked' })
+    await waiting
+    await w.clock.advance(30_000)
+    const reached = w.run
+    const saved = JSON.stringify([...w.store])
+    replay = true
+    release()
+    await clicked
+    expect(reached).toMatchObject({ phase: 'triage', findings: [expect.objectContaining({ id: 'G2-1', isSecurity: true })] })
+    expect(w.toasts.at(-1)).toContain('Not applied')
+    expect(w.run).toEqual(reached)
+    expect(JSON.stringify([...w.store])).toBe(saved)
+    await w.clock.advance(1000)
+    expect(w.prompts.some(text => text.includes('the person waived') || text.includes('the person stopped'))).toBe(false)
+    await ui.unmount()
+  })
+
+  test(`pane ${action} and a late triage response cannot split the record write from the run transition`, async ($, on) => {
+    const w = world(on)
+    w.git.roster = roster
+    await toPost($, w)
+    w.gh.comments = [inline(11, '**P1** SQL injection', w.gh.prHead)]
+    w.gh.reviews = covers(w.gh.prHead)
+    let entered!: () => void
+    let release!: () => void
+    const waiting = new Promise<void>(resolve => { entered = resolve })
+    const reads = new Promise<void>(resolve => { release = resolve })
+    w.gh.onPrView = async () => {
+      if (w.run?.phase === 'collect' && !w.run.collect) {
+        w.gh.onPrView = undefined
+        entered()
+        await reads
+      }
+    }
+    const poll = w.clock.advance(30_000)
+    await waiting
+    const ui = await mountPane($)
+    const before = await recordOf(w)
+    const prompts = w.prompts.length
+    w.afterSet = async key => {
+      if (key !== KEY) return
+      w.afterSet = undefined
+      release()
+      await w.clock.advance(1000)
+    }
+    await ui.press({ key: action })
+    if (action === 'waive-post') await ui.input({ key: 'reason', text: 'checked' })
+    await poll
+    await w.clock.advance(1000)
+    const after = await recordOf(w)
+    expect(w.afterSet).toBeUndefined()
+    if (w.toasts.at(-1)?.includes('Not applied')) {
+      expect(after).toEqual(before)
+      expect(w.run?.phase).toBe('triage')
+    } else {
+      expect(w.run?.status).toBe(action === 'stop' ? 'stopped' : 'waived')
+      expect(after.attempts).toBe(before.attempts + (action === 'stop' ? 1 : 0))
+      expect(after.waivers).toHaveLength(action === 'stop' ? 0 : 1)
+      expect(w.prompts.slice(prompts)).toHaveLength(1)
+      expect(w.prompts.at(-1)).toContain('the person')
+    }
+    await ui.unmount()
+  })
+}
+
+for (const change of ['owner', 'record']) {
+  test(`pane Stop cannot end the run after a new ${change} takes over at commit`, async ($, on) => {
+    const w = world(on)
+    await toPost($, w)
+    await w.clock.advance(1000)
+    const ui = await mountPane($)
+    const before = await recordOf(w)
+    const run = await runOf(w)
+    const prompts = w.prompts.length
+    const replacement = { ...before, lifecycleId: 'L2' }
+    w.afterSet = async key => {
+      if (key !== KEY) return
+      w.afterSet = undefined
+      if (change === 'record') w.store.set(KEY, replacement)
+      else w.store.set(`${KEY}:owner`, { sessionId: 'session-2', beatAt: 2000 })
+    }
+    await ui.press({ key: 'stop' })
+    expect(w.afterSet).toBeUndefined()
+    expect(w.run).toEqual(run)
+    expect(w.toasts.at(-1)).toContain('review changed')
+    if (change === 'record') expect(await recordOf(w)).toEqual(replacement)
+    else expect(w.stored(`${KEY}:owner`)).toEqual({ sessionId: 'session-2', beatAt: 2000 })
+    await w.clock.advance(1000)
+    expect(w.prompts).toHaveLength(prompts)
+    await ui.unmount()
+  })
+}
+
+test('pane hands an idle shared record back to the command without taking ownership', async ($, on) => {
+  const w = world(on)
+  await $.tool.call(createPr)
+  await say($, 'stop')
+  w.store.set(KEY, { ...await recordOf(w), relayRev: 3, relayKey: '@feat/x' })
+  const before = JSON.stringify([...w.store])
+  const ui = await mountPane($)
+  expect(await ui.findAll({ key: 'waive-pre' })).toHaveLength(0)
+  expect(await ui.find({ type: 'Text', text: '/pr-gate waive pre <reason>' })).toBeDefined()
+  expect(JSON.stringify([...w.store])).toBe(before)
+  await ui.unmount()
+})
+
+test('pane can waive an idle local review and removes the covered action', async ($, on) => {
+  const w = world(on)
+  await toPost($, w)
+  await say($, 'stop')
+  await w.clock.advance(1000)
+  const ui = await mountPane($)
+  const prompts = w.prompts.length
+  expect(await ui.findAll({ key: 'stop' })).toHaveLength(0)
+  await ui.press({ key: 'waive-post' })
+  await ui.input({ key: 'reason', text: 'checked separately' })
+  expect(await ui.findAll({ key: 'waive-post' })).toHaveLength(0)
+  expect((await recordOf(w)).waivers).toHaveLength(1)
+  await w.clock.advance(1000)
+  expect(w.prompts.slice(prompts)).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('pane buttons do not authorize plugin or SDK commands', async ($, on) => {
+  const w = world(on)
+  await $.tool.call(createPr)
+  const ui = await mountPane($)
+  await ui.press({ key: 'waive-pre' })
+  const before = JSON.stringify([...w.store])
+  for (const origin of [{ kind: 'plugin', plugin: 'other' }, { kind: 'sdk' }]) {
+    for (const args of ['waive pre checked', 'waive post checked', 'waive R1-1 checked', 'allow 1 checked', 'reset']) {
+      expect((await say($, args, { ...asPerson, origin })).text).toContain('Only the person')
+    }
+  }
+  expect(JSON.stringify([...w.store])).toBe(before)
+  expect(w.prompts).toEqual([])
+  await ui.unmount()
+})
+
+const nameReviewers = (on: Parameters<TestBody>[1]) => {
+  on('state.set', RUN, (_$, e, next) => {
+    const run = e.value as Run | null
+    if (!run || run.phase !== 'review') return next(e)
+    const pending = run.pending.map(one => one.isStarting ? one : { ...one, agentId: one.role === 'challenge' || run.effort === 'low' ? 'agent-2' : 'agent-1' })
+    return next({ ...e, value: { ...run, pending } })
+  })
+}
+
+test('pane activity distinguishes a delayed spawn from a running reviewer', async ($, on) => {
+  let release!: () => void
+  let entered!: () => void
+  const delay = new Promise<void>(resolve => { release = resolve })
+  const waiting = new Promise<void>(resolve => { entered = resolve })
+  nameReviewers(on)
+  const w = world(on)
+  w.onSpawn = async description => {
+    if (description?.endsWith('challenge')) {
+      entered()
+      await delay
+    }
+  }
+  w.git.numstat = '10\t2\tsrc/auth/login.ts'
+  const starting = $.tool.call(createPr)
+  await waiting
+  const ui = await mountPane($)
+  expect(await ui.find({ type: 'Text', text: 'Starting: Codex challenge' })).toBeDefined()
+  expect(await ui.findAll({ type: 'Text', text: 'Background: Codex challenge' })).toHaveLength(0)
+  await done($, turn(review('r1-review', 'PASS'), 'agent-1'))
+  release()
+  await starting
+  expect((await ui.findAll({ type: 'Text', text: 'Background:' })).map(one => one.text)).toEqual(['Background: Codex challenge'])
+  await done($, turn(review('r1-challenge', 'PASS'), 'agent-2'))
+  expect(w.run?.status).toBe('passed')
+  await ui.unmount()
+})
+
+test('pane activity lists each pending reviewer only until their own answer and never calls a main turn background work', async ($, on) => {
+  nameReviewers(on)
+  const w = world(on)
+  w.git.numstat = '10\t2\tsrc/auth/login.ts'
+  await $.tool.call(createPr)
+  const ui = await mountPane($)
+  const background = async () => (await ui.findAll({ type: 'Text', text: 'Background:' })).map(one => one.text)
+  expect(await background()).toEqual(['Background: Codex review', 'Background: Codex challenge'])
+  await $.tool.call({ tool: 'Bash', command: 'codex review', agentId: 'agent-1' } as never)
+  expect(await ui.find({ type: 'Text', text: 'reviewing the diff' })).toBeDefined()
+  await done($, turn(review('r1-review', 'FAIL', [P1]), 'agent-1'))
+  expect(await background()).toEqual(['Background: Codex challenge'])
+  expect(await ui.findAll({ type: 'Text', text: 'reviewing the diff' })).toHaveLength(0)
+  await done($, turn(review('r1-challenge', 'PASS'), 'agent-2'))
+  expect(await background()).toEqual([])
+  expect(await ui.find({ type: 'Text', text: 'main agent' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('pane activity names post verification and a final-head check only while dispatched', { options: { allowanceStandard: 1 } }, async ($, on) => {
+  const w = world(on)
+  await toTriage($, w)
+  const ui = await mountPane($)
+  const background = async () => (await ui.findAll({ type: 'Text', text: 'Background:' })).map(one => one.text)
+  expect(await background()).toEqual([])
+  w.git.head = w.gh.prHead = 'e'.repeat(40)
+  await done($, triaged('r2-triage', [{ id: 'G2-1', action: 'fixed', severity: 'P1', replyId: '991' }]))
+  expect(await background()).toEqual(['Background: Codex verification'])
+  await done($, accept('r2-verify', w))
+  expect(await background()).toEqual([])
+  w.gh.comments = [inline(11, '**P1** SQL injection', 'a'.repeat(40)), inline(12, 'nit: rename this', w.gh.prHead)]
+  w.gh.reviews = covers(w.gh.prHead)
+  await w.clock.advance(31_000)
+  w.git.head = w.gh.prHead = 'f'.repeat(40)
+  await done($, triaged('r3-triage', [{ id: 'G3-1', action: 'fixed', severity: 'P3', replyId: '993' }]))
+  await done($, accept('r3-verify', w, { 'G2-1': true, 'G3-1': true }))
+  expect(w.run?.roundKind).toBe('final-head-check')
+  expect(await background()).toEqual([])
+  w.gh.reviews = covers(w.gh.prHead)
+  await w.clock.advance(30_000)
+  expect(await background()).toEqual(['Background: Codex final-head check'])
+  await done($, turn(review('r4-review', 'PASS'), `agent-${w.spawned.length}`))
+  expect(await background()).toEqual([])
+  await ui.unmount()
+})
+
+for (const end of ['stop', 'timeout', 'takeover']) {
+  test(`pane activity clears on ${end} and ignores the timed-out reviewer's late answer`, { options: { reviewEffort: 'medium' } }, async ($, on) => {
+    nameReviewers(on)
+    const w = world(on)
+    await $.tool.call(createPr)
+    const ui = await mountPane($)
+    const work = { type: 'Text' as const, text: 'Background: Codex review' }
+    expect(await ui.find(work)).toBeDefined()
+    const timeout = (id: string) => turn(`${TRAILER}\n{"step":"r1-review","gate":"ERROR","error":"timeout"}`, id)
+    await done($, timeout('agent-1'))
+    await done($, turn(review('r1-review', 'PASS'), 'agent-1'))
+    expect(w.run?.pending[0]?.agentId).toBe('agent-2')
+    expect(await ui.findAll(work)).toHaveLength(1)
+    if (end === 'stop') await ui.press({ key: 'stop' })
+    if (end === 'timeout') await done($, timeout('agent-2'))
+    if (end === 'takeover') {
+      w.store.set(`${KEY}:owner`, { sessionId: 'another', beatAt: 1000 })
+      await done($, turn(review('r1-review', 'PASS'), 'agent-2'))
+    }
+    expect(w.run?.status).not.toBe('running')
+    expect(await ui.findAll(work)).toHaveLength(0)
+    await ui.unmount()
+  })
+}
 
 test('the pane shows the phase, the shared budget, who is awaited, and reported vs verified fixes', async ($, on) => {
   const w = world(on)
@@ -8282,4 +8814,3 @@ test('A9.7: after the merge an acli read that fails, or is unauthorized, blocks 
   expect(archivedOf(w)?.findings.find(one => one.id === 'G2-1')?.jiraTicket).toBe('KAN-512')
   expect(creates(w)).toHaveLength(1)
 })
-

@@ -253,6 +253,128 @@ test('R117: targeted interactive resume waits for release, then claims the same 
   expect(linesOf(fake, PR_OBJECT).filter(line => line.text.includes('resume #7'))).toHaveLength(1)
 })
 
+for (const change of ['same', 'replacement', 'new lease', 'installing']) {
+  test(`pane shared post waiver releases only its retained lease at delivery: ${change}`, async ($, on) => {
+    const { fake, seen, a, b, w } = await stoppedPR($, on)
+    expect((await say($, 'resume #7')).text).toContain('Lifecycle resumed')
+    const ui = await $.ui.mount({
+      plugin: 'pr-lifecycle', surface: 'terminal', component: 'Pane', requestId: 'pr-lifecycle',
+      props: { title: 'PR lifecycle', isFocused: true, bodyColumns: 60, placement: 'dock', scroll: { top: 0, bodyRows: 40, rows: 40 } as never, view: {} as never },
+    })
+    await ui.press({ key: 'waive-post' })
+    await ui.input({ key: 'reason', text: 'checked' })
+    expect(w.run?.status).toBe('waived')
+    const held = fake.objects.get(PR_OBJECT)?.lease
+    expect(held?.holder).toBe(a.sessionId)
+    if (change !== 'same') await updateRecord(a.$, ROOT_A, PR_BRANCH, rec => ({ ...rec, lifecycleId: 'L2', waivers: [] }))
+    const acquired = change === 'new lease' || change === 'installing'
+    let release!: () => void
+    let entered!: () => void
+    const waiting = new Promise<void>(resolve => { entered = resolve })
+    const resume = new Promise<void>(resolve => { release = resolve })
+    let starting: Promise<{ text: string }> | undefined
+    if (acquired) {
+      await claimLease(b.$, ROOT_B, PR_BRANCH, true)
+      if (change === 'installing') {
+        w.gh.onPrView = async () => {
+          w.gh.onPrView = undefined
+          entered()
+          await resume
+        }
+        starting = say($, 'resume')
+        await waiting
+      } else {
+        expect((await say($, 'resume')).text).toContain('Lifecycle resumed')
+        expect(w.run).toMatchObject({ status: 'running', lifecycleId: 'L2' })
+      }
+      expect(fake.objects.get(PR_OBJECT)?.lease?.token).not.toBe(held?.token)
+    }
+    const current = fake.objects.get(PR_OBJECT)?.lease
+    const before = seen.length
+    await w.clock.advance(1000)
+    expect(w.prompts).toHaveLength(change === 'same' ? 1 : 0)
+    if (acquired) {
+      expect(fake.objects.get(PR_OBJECT)?.lease).toMatchObject({ holder: a.sessionId, token: current?.token })
+    } else expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
+    expect(seen.slice(before).filter(one => one.op === 'releaseIf')).toHaveLength(acquired ? 0 : 1)
+    expect(seen.some(one => one.op === 'release')).toBe(false)
+    release()
+    if (starting) expect((await starting).text).toContain('Lifecycle resumed')
+    await ui.unmount()
+  })
+}
+
+for (const action of ['stop', 'waive-post']) {
+  test(`pane ${action} keeps its original lease when allow takes a new one between save and finish`, async ($, on) => {
+    const { fake, a, w, seen } = await stoppedPR($, on)
+    expect((await say($, 'resume #7')).text).toContain('Lifecycle resumed')
+    const ui = await $.ui.mount({
+      plugin: 'pr-lifecycle', surface: 'terminal', component: 'Pane', requestId: 'pr-lifecycle',
+      props: { title: 'PR lifecycle', isFocused: true, bodyColumns: 60, placement: 'dock', scroll: { top: 0, bodyRows: 40, rows: 40 } as never, view: {} as never },
+    })
+    const before = seen.length
+    const original = fake.objects.get(PR_OBJECT)?.lease?.token
+    let replacement: number | undefined
+    w.beforeRead = async key => {
+      if (key !== recordKey(ROOT_A, PR_BRANCH)) return
+      const stored = recordIn(a)
+      if (action === 'stop' ? stored.attempts === 0 : !stored.waivers.length) return
+      w.beforeRead = undefined
+      await say($, 'allow 1 replacement')
+      replacement = fake.objects.get(PR_OBJECT)?.lease?.token
+    }
+    await ui.press({ key: action })
+    if (action !== 'stop') await ui.input({ key: 'reason', text: 'checked' })
+    expect(replacement).toBeGreaterThan(original ?? Infinity)
+    expect(w.run?.status).toBe(action === 'stop' ? 'stopped' : 'waived')
+    await w.clock.advance(2000)
+    expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe(replacement)
+    expect(opsOf(seen.slice(before))).not.toContain('releaseIf#=200')
+    await ui.unmount()
+  })
+
+  for (const timing of ['none', 'before delivery', 'in flight']) {
+    test(`pane ${action} releases the confirming beat's identity only (same-session take: ${timing})`, async ($, on) => {
+      const { fake, a, w, seen } = await stoppedPR($, on)
+      expect((await say($, 'resume #7')).text).toContain('Lifecycle resumed')
+      const ui = await $.ui.mount({
+        plugin: 'pr-lifecycle', surface: 'desktop', component: 'Pane', requestId: 'pr-lifecycle',
+        props: { title: 'PR lifecycle', isFocused: true, bodyColumns: 60, placement: 'dock', scroll: { top: 0, bodyRows: 40, rows: 40 } as never, view: {} as never },
+      })
+      await ui.press({ key: action })
+      if (action !== 'stop') await ui.input({ key: 'reason', text: 'checked' })
+      expect(w.run?.status).toBe(action === 'stop' ? 'stopped' : 'waived')
+      const held = fake.objects.get(PR_OBJECT)?.lease
+      expect(held?.holder).toBe(a.sessionId)
+      if (timing !== 'none') await updateRecord(a.$, ROOT_A, PR_BRANCH, rec => ({ ...rec, lifecycleId: 'L2', waivers: [] }))
+      const replace = async () => {
+        await claimLease(a.$, ROOT_A, PR_BRANCH, true)
+        expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe((held?.token ?? 0) + 1)
+      }
+      if (timing === 'before delivery') await replace()
+      const fetch = fake.fetch
+      fake.fetch = async (url, init) => {
+        const op = JSON.parse(bodyText(init) ?? '{}').op
+        if (timing === 'in flight' && (op === 'releaseIf' || op === 'release')) await replace()
+        return fetch(url, init)
+      }
+      const from = seen.length
+      await w.clock.advance(2000)
+      const delivered = opsOf(seen.slice(from))
+      expect(w.prompts).toHaveLength(timing === 'none' ? 1 : 0)
+      if (timing === 'none') {
+        expect(delivered).toContain('releaseIf#=200')
+        expect(fake.objects.get(PR_OBJECT)?.lease).toBeNull()
+      } else {
+        if (timing === 'in flight') expect(delivered).toContain('releaseIf#=409')
+        expect(fake.objects.get(PR_OBJECT)?.lease?.token).toBe((held?.token ?? 0) + 1)
+        expect((await keptLease(a.$, ROOT_A, PR_BRANCH))?.token).toBe((held?.token ?? 0) + 1)
+      }
+      await ui.unmount()
+    })
+  }
+}
+
 test('R105: ordinary interactive resume still takes a live same-principal lease', async ($, on) => {
   const { fake, seen, a, b, w } = await stoppedPR($, on)
   await claimLease(b.$, ROOT_B, PR_BRANCH, true)

@@ -5,7 +5,7 @@ import { newRecord, roundOf } from '../hooks/lifecycle'
 import { recordKey } from '../hooks/store'
 import { createPr, done, inspect, isHeld, P1, P2, review, RUN, runOf, TRAILER, turn, world } from './world'
 import type { World } from './world'
-import type { LifecycleRecord } from '../types'
+import type { LifecycleRecord, Run } from '../types'
 
 const recordOf = (w: World): LifecycleRecord => w.stored('lifecycle:/repo:feat/x') as LifecycleRecord
 
@@ -969,6 +969,30 @@ test('only the person waives the pre-PR review, and a waiver lets that commit op
   expect(isHeld(await $.tool.call(createPr))).toBe(false)
   expect(w.opened).toHaveLength(1)
 })
+
+for (const action of ['stop', 'waive-pre']) {
+  test(`pane ${action} rendered for L1 cannot act on a replacement run for L2`, async ($, on) => {
+    const w = world(on)
+    let replacement: Run | undefined
+    on('state.get', RUN, (_$, e, next) => replacement ? { value: { value: replacement } } as never : next(e))
+    await $.tool.call(createPr)
+    const ui = await $.ui.mount({
+      plugin: 'pr-lifecycle', surface: 'desktop', component: 'Pane', requestId: 'pr-lifecycle',
+      props: { title: 'PR lifecycle', isFocused: true, bodyColumns: 48, placement: 'dock', scroll: { top: 0, bodyRows: 40, rows: 40 } as never, view: {} as never },
+    })
+    if (action === 'waive-pre') await ui.press({ key: action })
+    const other = { ...recordOf(w), lifecycleId: 'L2', root: '/b', branch: 'feature/b' }
+    w.store.set(recordKey(other.root, other.branch), other)
+    replacement = { ...await runOf(w), id: 'replacement', root: other.root, branch: other.branch }
+    const before = JSON.stringify([[...w.store], w.run])
+    if (action === 'stop') await ui.press({ key: action })
+    else await ui.input({ key: 'reason', text: 'reviewed' })
+    expect(w.toasts.at(-1)).toContain('Not applied')
+    expect(JSON.stringify([[...w.store], w.run])).toBe(before)
+    expect(w.prompts).toEqual([])
+    await ui.unmount()
+  })
+}
 
 test('the pane lists the to-dos and the findings on each surface', async ($, on) => {
   const w = world(on)

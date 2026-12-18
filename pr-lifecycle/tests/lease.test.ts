@@ -101,6 +101,85 @@ const breakLease = (fake: FakeRelay, path = PATH): Promise<number> => asAdam(fak
 const secretOf = (w: World, sessionId = 'session-1'): string | undefined => w.store.get(`relay-secret:${sessionId}`) as string | undefined
 const opsOf = (seen: Seen[]): string[] => seen.map(one => `${one.op}${one.at}`)
 
+for (const scope of ['pre', 'post']) {
+  for (const lost of [true, false]) {
+    test(`pane ${scope} sends an instruction only after shared waiver confirmation (lost commit response: ${lost})`, async ($, on) => {
+      const { w, fake, seen } = relayed(on)
+      await $.tool.call(createPr)
+      if (scope === 'post') {
+        await done($, turn(review('r1-review', 'PASS')))
+        await $.tool.call(createPr)
+      }
+      await w.clock.advance(1000)
+      const ui = await $.ui.mount({
+        plugin: 'pr-lifecycle', surface: 'terminal', component: 'Pane', requestId: 'pr-lifecycle',
+        props: { title: 'PR lifecycle', isFocused: true, bodyColumns: 60, placement: 'dock', scroll: { top: 0, bodyRows: 40, rows: 40 } as never, view: {} as never },
+      })
+      const prompts = w.prompts.length
+      const before = seen.length
+      const inner = fake.fetch
+      let attempted = false
+      fake.fetch = async (to, init) => {
+        if (JSON.parse(bodyText(init) ?? '{}').op === 'commit') {
+          attempted = true
+          if (lost) throw new Error('no commit response')
+        }
+        return inner(to, init)
+      }
+      await ui.press({ key: `waive-${scope}` })
+      await ui.input({ key: 'reason', text: 'checked' })
+      expect(seen.slice(before).some(one => one.op === 'beat' && one.status === 200)).toBe(true)
+      expect(attempted).toBe(true)
+      expect((w.stored(KEY) as LifecycleRecord).waivers).toHaveLength(1)
+      const remote = fake.objects.get(scope === 'pre' ? OBJECT : PR_OBJECT)?.record as LifecycleRecord
+      expect(remote.waivers).toHaveLength(lost ? 0 : 1)
+      if (lost) {
+        expect(w.stored(`${KEY}:relay-pending`)).toBe(true)
+        expect(w.toasts.at(-1)).toContain('pending relay confirmation')
+        expect(w.run?.status).toBe('stopped')
+        expect(w.run?.message).toContain('pending relay confirmation')
+        expect(seen.slice(before).some(one => one.op === 'log' && one.text?.includes(`/pr-gate waive ${scope}`))).toBe(false)
+      } else {
+        expect(w.toasts.at(-1)).toContain(`waived ${scope}-PR`)
+        expect(w.run?.status).toBe('waived')
+      }
+      await w.clock.advance(2000)
+      expect(w.prompts.slice(prompts)).toHaveLength(lost ? 0 : 1)
+      await ui.unmount()
+    })
+  }
+}
+
+test('pane post requires the exact R120 receipt, not just an advanced mirror revision', async ($, on) => {
+  const { w, fake } = relayed(on)
+  await $.tool.call(createPr)
+  await done($, turn(review('r1-review', 'PASS')))
+  await $.tool.call(createPr)
+  await w.clock.advance(1000)
+  const before = w.prompts.length
+  const rev = (w.stored(KEY) as LifecycleRecord).relayRev
+  const ui = await $.ui.mount({
+    plugin: 'pr-lifecycle', surface: 'terminal', component: 'Pane', requestId: 'pr-lifecycle',
+    props: { title: 'PR lifecycle', isFocused: true, bodyColumns: 60, placement: 'dock', scroll: { top: 0, bodyRows: 40, rows: 40 } as never, view: {} as never },
+  })
+  w.afterSet = async key => {
+    if (key !== `${KEY}:relay-post`) return
+    w.afterSet = undefined
+    const receipt = w.stored(key) as { posts: string[] }
+    w.store.set(key, { ...receipt, posts: receipt.posts.map(id => JSON.stringify([...JSON.parse(id).slice(0, -1), 2])) })
+  }
+  await ui.press({ key: 'waive-post' })
+  await ui.input({ key: 'reason', text: 'checked' })
+  expect(w.afterSet).toBeUndefined()
+  expect((w.stored(KEY) as LifecycleRecord).relayRev).toBeGreaterThan(rev ?? Infinity)
+  expect(fake.objects.get(PR_OBJECT)?.record).toMatchObject({ waivers: [{ scope: 'post', by: 'pane', prAtIssue: 1 }] })
+  expect(w.toasts.at(-1)).toContain('pending relay confirmation')
+  expect(w.run?.status).toBe('stopped')
+  await w.clock.advance(2000)
+  expect(w.prompts).toHaveLength(before)
+  await ui.unmount()
+})
+
 test('the relay holder beats every 60 s, and its ownership checks make no network read while the lease holds', { timeoutMs: 15_000 }, async ($, on) => {
   const { w, fake, seen } = relayed(on)
   await $.tool.call(createPr)

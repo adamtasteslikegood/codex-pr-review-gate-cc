@@ -75,6 +75,9 @@ import {
   onAnswer,
   onTurnStart,
   PANE,
+  confirmPanePre,
+  paneKey,
+  paneRun,
   patch,
   prStateOf,
   reserveRunWrite,
@@ -89,21 +92,22 @@ import {
   tellAgent,
   untriagedFeedback,
 } from './round'
-import type { Config, RecordKey } from './round'
+import type { Config, PaneTarget, RecordKey } from './round'
 import { renderPane } from './pane'
 import { keyPath, relayCall, relayOf } from './relay'
 import {
   acknowledgedPost, confirmMergePost, inspectionOrigin, inspectRecords, latestArchive, liveRecords, loadRecord, logEvent, relayLog, RelayRefused, releaseLease,
-  stuckFilings, transact, updateRecord, upsertRecord,
+  beatLease, stuckFilings, transact, updateRecord, upsertRecord,
 } from './store'
 import type { Inspection, LeaseIdentity, RelayLine, RelayLog } from './store'
-import { matchesResume, selectResume } from './resume'
+import { checkoutProblem, matchesResume, selectResume } from './resume'
 import type { Selection } from './resume'
 
 const COMMAND = 'pr-gate'
 // The same state round.ts writes: the engine reads an atom only where this file makes it.
 const runAtom = atom({ plugin: 'pr-lifecycle', key: 'run' } as const, null)
 const tickAtom = atom({ plugin: 'pr-lifecycle', key: 'tick' } as const, 0)
+const waiverForm = atom({ plugin: 'pr-lifecycle', key: 'waiverForm' } as const, '')
 
 type Engine = EngineInterface
 
@@ -115,6 +119,7 @@ let sessionCwd: string | undefined
 /** `c` is the base's settings (configFor), for the tier's own effort (R69). */
 const passThroughRun = (rec: LifecycleRecord, cwd: string, now: number, c: Config): Run => ({
   id: `${now}`,
+  lifecycleId: rec.lifecycleId,
   cwd,
   root: rec.root,
   branch: rec.branch,
@@ -1223,22 +1228,60 @@ const isTargeted = (args: string): boolean => {
 
 let resuming = false
 
+const stalePane = 'Not applied: the review changed. Check /pr-gate status and try again.'
+const bufferedAnswer = (run: Run | null): string | undefined =>
+  run?.pending.some(one => one.answer !== undefined) ? 'Not applied: wait until the completed answer is classified, then retry.' : undefined
+
+async function paneProblem($: Engine, pane: PaneTarget): Promise<string | undefined> {
+  const { record, slug } = pane
+  const { root, branch, head, base, pr, lifecycleId } = record
+  if (!lifecycleId) return stalePane
+  if (pr !== undefined) {
+    const target = { root, branch, head, base, pr, lifecycleId, slug, isShared: record.relayRev !== undefined }
+    if (!matchesResume(target, record)) return stalePane
+    const why = await checkoutProblem($, target)
+    if (why) return `Not applied: ${why}. Check /pr-gate status #${pr}.`
+  } else {
+    const list = await $.process.run(['gh', 'pr', 'list', '--repo', slug, '--head', branch, '--state', 'open', '--limit', '1', '--json', 'number'], {
+      cwd: root, timeoutMs: 30_000,
+    })
+    const prs = list.exitCode === 0 && !list.isStdoutTruncated ? JSON.parse(list.stdout) : undefined
+    if (!Array.isArray(prs)) return 'Not applied: GitHub could not confirm whether the PR is open.'
+    if (prs.length) return 'Not applied: a PR is already open. Check /pr-gate status.'
+    const here = await hereOf($)
+    if (here?.root !== root || here.branch !== branch || (await git($, root, ['rev-parse', 'HEAD'])).out !== head) return stalePane
+  }
+  for (const push of [false, true]) {
+    const origin = await inspectionOrigin($, root, push)
+    if (origin?.host !== 'github.com' || origin.slug !== slug) return 'Not applied: the repository changed.'
+  }
+  const current = await loadRecord($, root, branch)
+  if (!current || paneKey(current, await getRun($), slug) !== pane.key) return stalePane
+  if (record.relayRev !== undefined) {
+    const lease = await beatLease($, root, branch, async () => false)
+    if (!('mine' in lease)) return 'Not applied: the relay could not confirm ownership. Check /pr-gate status.'
+    pane.lease = lease.mine
+  }
+  if (await isOwnedElsewhere($, root, branch)) return 'Not applied: another session owns this review.'
+  return undefined
+}
+
 /** Logs a person's command and the first line of its reply on the branch's record (`/pr-gate log`). */
-async function logCommand($: Engine, args: string, reply: string, origin: string): Promise<void> {
+async function logCommand($: Engine, args: string, reply: string, origin: string, pane?: PaneTarget): Promise<void> {
   const verb = args.trim().split(/\s+/)[0] ?? ''
   // Only the person's own: an agent's run of a person-only command is refused, and is no step of theirs.
   if (!LOGGED.includes(verb) || !isPerson(origin) || isTargeted(args)) return
-  const here = await hereOf($)
+  const here = pane?.record ?? await hereOf($)
   if (here === undefined) return
   const said = reply.split('\n')[0]?.replace(/^\/pr-gate:?\s*/, '') ?? ''
-  await logEvent($, here.root, here.branch, 'person', `/${COMMAND} ${args.trim()} → ${said}`)
+  await logEvent($, here.root, here.branch, 'person', `/${COMMAND} ${args.trim()} → ${said}`, pane?.record.lifecycleId)
 }
 
 /**
  * `/pr-gate start|<base>`, `status`, `log`, `stop`, `resume`, `waive pre|post|[<branch>:]<findingId> <reason>`, `allow <n> <reason>`, `reset`.
  * Waivers, `allow` and `reset` are the person's alone. The replies may start with the command; prompts never do (R21).
  */
-const runCommand = async ($: Engine, args: string, origin: string): Promise<string> => {
+const runCommand = async ($: Engine, args: string, origin: string, pane?: PaneTarget): Promise<string> => {
   const [verb = '', ...rest] = args.trim().split(/\s+/)
   if (verb === 'status' || verb === 'log') return inspectText($, verb, rest)
   if (isTargeted(args)) {
@@ -1259,17 +1302,29 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
   const run = await getRun($)
   if (verb === 'stop') {
     if (run === null || run.status !== 'running') return `/${COMMAND} is not running.`
-    const driver = isPerson(origin) ? (await claimDriver($, run.root, run.branch)) ?? {} : undefined
-    dropQueued(run)
-    const ended = await finish($, run.id, 'stopped', 'Stopped by the person.', false, isPerson(origin), driver)
+    if (pane) {
+      const problem = await paneProblem($, pane)
+      if (problem) return problem
+      pane.release = await reserveRunWrite()
+    }
+    const driver = !pane && isPerson(origin) ? (await claimDriver($, run.root, run.branch)) ?? {} : undefined
+    if (!pane) dropQueued(run)
+    const ended = await finish($, run.id, 'stopped', 'Stopped by the person.', false, isPerson(origin), driver, pane?.release, pane)
+    if (pane && !ended) return pane.attemptSaved ? 'The review changed after the attempt was saved. Check /pr-gate status.' : stalePane
+    if (pane) {
+      dropQueued(run)
+      pane.accepted = true
+    }
     if (isPerson(origin)) {
-      await tellAgent($, ended ?? run, 'stopped the gate', 'stop waiting on it. Opening and merging stay held; /pr-gate resume continues it.')
+      const key = { ...(ended ?? run), paneRecord: pane?.record, paneLease: pane?.lease }
+      await tellAgent($, key, 'stopped the gate', 'stop waiting on it. Opening and merging stay held; /pr-gate resume continues it.')
     }
     return `/${COMMAND} stopped. The record stays: /${COMMAND} resume continues it. Opening and merging stay held.`
   }
   const isPersons = verb === 'waive' || verb === 'allow' || verb === 'reset'
   // An agent's or a plugin's command run never grants one.
-  if (isPersons && origin !== 'composer' && origin !== 'bridge') return 'Only the person can waive, allow rounds or reset.'
+  const paneWaiver = pane !== undefined && verb === 'waive' && (rest[0] === 'pre' || rest[0] === 'post') && rest[0] === pane.record.phase
+  if (isPersons && origin !== 'composer' && origin !== 'bridge' && !paneWaiver) return 'Only the person can waive, allow rounds or reset.'
   if (!isPersons && verb !== 'resume') {
     const base = verb === '' || verb === 'start' ? rest[0] : verb
     return `/${COMMAND}: ${await startGate($, { base })}`
@@ -1283,7 +1338,9 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
   const aimed = verb === 'waive' ? await waiveTarget($, root, checkedOut, rest[0] ?? '') : { branch: checkedOut }
   if ('refusal' in aimed) return aimed.refusal
   const { branch } = aimed
+  if (pane && (root !== pane.record.root || branch !== pane.record.branch || head !== pane.record.head)) return stalePane
   const stored = await loadRecord($, root, branch)
+  if (pane && (!stored || paneKey(stored, run, pane.slug) !== pane.key)) return stalePane
   const rec = stored?.phase === 'archived' ? undefined : stored
   const now = await $.clock.now()
   // The person's waive, allow or reset takes the record for this session (#13), once it is accepted: what it starts is this
@@ -1436,8 +1493,15 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
     // A record started by the waiver takes its allowance from the base's own settings (R67), read before the lock.
     const { allowances } = (await configFor($, root, found?.name ?? rec?.base ?? '')).config
     // A waiver covers this commit for the record's base at this moment, and is kept in the record's history.
-    const waived = await upsertRecord($, root, branch, one => {
-      refusal = refusalOf(one)
+    if (pane) {
+      const problem = await paneProblem($, pane)
+      if (problem) return problem
+      pane.release = await reserveRunWrite()
+    }
+    const waived = await upsertRecord($, root, branch, async one => {
+      const live = pane ? await paneRun($, pane, one) : null
+      if (live === undefined) return undefined
+      refusal = bufferedAnswer(live) ?? refusalOf(one) ?? (one && live ? refusalOf({ ...one, findings: live.findings }) : undefined)
       if (refusal !== undefined) return undefined
       const base =
         one?.phase === 'archived' || one === undefined
@@ -1459,12 +1523,21 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
           : one
       const waiver = { scope: 'pre' as const, head, base: base.base, reason, by: origin, at: now }
       return { ...base, preStatus: 'waived' as const, preHead: head, waivers: [...base.waivers, waiver] }
-    }, { isPure: true })
-    if (refusal !== undefined || waived === undefined) return refusal ?? `/${COMMAND}: no pre waiver was recorded.`
-    const driver = await take()
-    if (isOurs && run.lifecycle === 'pre') await finish($, run.id, 'waived', `Waived: ${reason}`, false, false, driver)
-    await sayOpenPr($, waived, 'waived', now)
-    await tellAgent($, waived, `waived the pre-PR review of ${branch} at ${head.slice(0, 7)}: ${reason}`,
+    }, { isPure: !pane })
+    if (refusal !== undefined || waived === undefined) return refusal ?? (pane ? stalePane : `/${COMMAND}: no pre waiver was recorded.`)
+    if (pane) {
+      const pending = await confirmPanePre($, pane, waived, run)
+      if (pending) return pending
+      pane.accepted = true
+    }
+    const driver = !pane || !isOurs ? await take() : undefined
+    if (isOurs && run.lifecycle === 'pre') {
+      const ended = await finish($, run.id, 'waived', `Waived: ${reason}`, false, false, driver, pane?.release, pane)
+      if (pane && !ended) return `/${COMMAND} waived pre-PR review for ${branch}. The run changed; check /${COMMAND} status.`
+    }
+    const key = { ...waived, paneRecord: pane?.record }
+    await sayOpenPr($, key, 'waived', now)
+    await tellAgent($, key, `waived the pre-PR review of ${branch} at ${head.slice(0, 7)}: ${reason}`,
       `open the pull request for ${branch} → ${waived.base}; the guard lets it through, and post-PR review runs once it opens.`)
     return (
       `/${COMMAND} waived pre-PR review for ${branch} at ${head.slice(0, 7)}: ${reason}. ` +
@@ -1475,7 +1548,7 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
   const postRun = (candidate: Run | null | undefined): Run | undefined =>
     candidate?.status === 'running' && candidate.lifecycle === 'post' && candidate.root === root && candidate.branch === branch ? candidate : undefined
   const expected = postRun(run)
-  const changed = `/${COMMAND}: the review changed. No post waiver was recorded. Check /${COMMAND} status and try again.`
+  const changed = pane ? stalePane : `/${COMMAND}: the review changed. No post waiver was recorded. Check /${COMMAND} status and try again.`
   const postRefusal = (current: LifecycleRecord | undefined, live: Run | undefined): string | undefined => {
     if (current?.lifecycleId !== stored?.lifecycleId || current?.generation !== stored?.generation || current?.pr !== stored?.pr ||
         current?.base !== stored?.base || current?.phase !== stored?.phase || live?.id !== expected?.id || live?.round !== expected?.round ||
@@ -1500,7 +1573,13 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
   }
   let refusal = postRefusal(stored, expected)
   if (refusal !== undefined) return refusal
-  const pr = await openPrOf($, root, branch)
+  if (pane) {
+    const problem = await paneProblem($, pane)
+    if (problem) return problem
+  }
+  const pr = pane?.record.pr !== undefined
+    ? { number: pane.record.pr, headRefOid: head, headRefName: branch, baseRefName: pane.record.base }
+    : await openPrOf($, root, branch)
   if (pr && rec?.pr !== undefined && pr.number !== rec.pr) return changed
   if (pr && rec && pr.baseRefName !== rec.base) {
     return `/${COMMAND}: reviewed for ${rec.base}, but PR #${pr.number} now targets ${pr.baseRefName}. No post waiver was recorded. Check /${COMMAND} status.`
@@ -1519,6 +1598,10 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
   // A record started here only carries the waiver: its base is the PR's, else the default branch (R1-5), else the first gated base.
   const fallback = rec === undefined && pr === undefined ? (await defaultBranchOf($, root)).name : undefined
   const recheckPost = async (one: LifecycleRecord | undefined): Promise<string | undefined> => {
+    if (pane) {
+      const live = await paneRun($, pane, one)
+      return live === undefined ? stalePane : postRefusal(one, postRun(live))
+    }
     let why: string | undefined
     await update($, runAtom, live => {
       why = postRefusal(one, postRun(live))
@@ -1531,7 +1614,7 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
     if (isKeptBy(error) || await isStoodDownBy($, { root, branch }, error)) return undefined
     throw error
   }
-  if (stored?.relayRev !== undefined) {
+  if (!pane && stored?.relayRev !== undefined) {
     const checked = await transact($, root, branch, async tx => ({ refusal: await recheckPost(await tx.load()) })).catch(failedPost)
     if (!checked) return changed
     refusal = checked.refusal
@@ -1541,7 +1624,8 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
       return `/${COMMAND}: ${heldNoteOf() ?? 'shared ownership could not be confirmed'}. Wait for ownership and retry. No post waiver was recorded.`
     }
   }
-  const releaseWrite = expected ? await reserveRunWrite() : undefined
+  const releaseWrite = expected || pane ? await reserveRunWrite() : undefined
+  const resumeTarget = pane ? expected?.resumeTarget : undefined
   const savePost = () => upsertRecord($, root, branch, async one => {
     refusal = await recheckPost(one)
     if (refusal !== undefined) return undefined
@@ -1591,9 +1675,13 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
         return message
       }
     }
-    if (!driver) driver = await claimDriver($, root, branch, { postWaiver: 'local' })
+    if (pane) pane.accepted = true
+    if (!driver && (!pane || !expected)) driver = await claimDriver($, root, branch, { postWaiver: 'local' })
     // The review the waiver settles stops collecting, as a pre waiver ends a pre run (R62).
-    if (expected) await finish($, expected.id, 'waived', `Waived: ${reason}`, false, false, driver ?? {}, releaseWrite)
+    if (expected) {
+      const ended = await finish($, expected.id, 'waived', `Waived: ${reason}`, false, !!resumeTarget, driver ?? {}, releaseWrite, pane)
+      if (pane && !ended) return `/${COMMAND} waived post-PR review for ${branch}. The run changed; check /${COMMAND} status.`
+    }
   } finally {
     releaseWrite?.()
   }
@@ -1602,8 +1690,10 @@ const runCommand = async ($: Engine, args: string, origin: string): Promise<stri
   const method = (await configFor($, root, pr?.baseRefName ?? after?.base ?? '')).config.mergeMethod
   // A reset while the standing was gathered supersedes this note (gate G7-3).
   const isSuperseded = after !== undefined && pr !== undefined && !(await isStillCurrent($, after))
+  if (isSuperseded && resumeTarget?.isShared) await releaseLease($, root, branch, pane?.lease)
   if (!isSuperseded) {
-    await tellAgent($, { root, branch }, `waived post-PR review of ${pr === undefined ? branch : `PR #${pr.number}`} at ${at.slice(0, 7)}: ${reason}`,
+    const key = { root, branch, paneRecord: pane?.record, paneLease: pane?.lease, resumeTarget }
+    await tellAgent($, key, `waived post-PR review of ${pr === undefined ? branch : `PR #${pr.number}`} at ${at.slice(0, 7)}: ${reason}`,
       standing === undefined
         ? 'the waiver is recorded, but GitHub did not return this pull request, so what else holds the merge is unknown. ' +
             'Check it with gh pr view before telling the person anything; do not merge.'
@@ -1632,10 +1722,13 @@ export const register: Register = (on, options) => {
         }
         // The main agent's call belongs to its step's own turn (R51); a sub-agent's to its id.
         if (e.agentId !== undefined) await noteSeen($, run, e.agentId)
-        const who = run.pending.find(one => isTurnOf(one, e.agentId))
+        const who = run.pending.find(one => one.answer === undefined && isTurnOf(one, e.agentId))
         if (who === undefined) return
         const activity = activityOf(who.role, String(e.tool), e as unknown as Record<string, unknown>)
-        if (activity !== run.activity) await patch($, run.id, one => ({ ...one, activity }))
+        if (activity !== who.activity) await patch($, run.id, one => ({
+          ...one,
+          pending: one.pending.map(each => each.step === who.step && each.answer === undefined && isTurnOf(each, e.agentId) ? { ...each, activity } : each),
+        }))
       })().catch(() => undefined)
     }
     const action = readPrAction(String(e.tool), e as unknown as Record<string, unknown>)
@@ -1787,11 +1880,48 @@ export const register: Register = (on, options) => {
     const root = run !== null ? run.root : top?.isOk === true ? top.out : ''
     const branch = run !== null ? run.branch : root === '' ? '' : (await git($, root, ['rev-parse', '--abbrev-ref', 'HEAD'])).out
     const rec = root !== '' && branch !== '' && branch !== 'HEAD' ? await loadRecord($, root, branch) : undefined
-    // The pane's Stop is the person's /pr-gate stop (R81): the owner check, the log line and the agent's message come with it.
-    const stop = async (): Promise<void> => {
-      const text = await holdingPrompts($, () => runCommand($, 'stop', 'pane'))
-      await logCommand($, 'stop', text, 'pane').catch(() => undefined)
+    if (!rec?.lifecycleId || (rec.phase !== 'pre' && rec.phase !== 'post') || (rec.phase === 'pre') !== (rec.pr === undefined) ||
+        (run && (run.lifecycleId !== rec.lifecycleId || run.root !== rec.root || run.branch !== rec.branch || run.lifecycle !== rec.phase ||
+          run.base !== rec.base || run.headSha !== rec.head))) return renderPane($, e, run, rec, now, {})
+    const slug = rec.slug?.toLowerCase() ?? (await inspectionOrigin($, root))?.slug
+    if (!slug) return renderPane($, e, run, rec, now, {})
+    const key = paneKey(rec, run, slug)
+    const editing = await read($, waiverForm) === key
+    const edit = async (open: boolean): Promise<void> => {
+      await update($, waiverForm, () => open ? key : '')
     }
-    return renderPane($, e, run, rec, now, { stop })
+    const act = async (args: string): Promise<void> => {
+      const pane: PaneTarget = { record: rec, slug, key }
+      try {
+        const text = await holdingPrompts($, () => runCommand($, args, 'pane', pane))
+        if (pane.accepted) await logCommand($, args, text, 'pane', pane)
+        $.ui.toast(text)
+      } catch {
+        $.ui.toast(pane.accepted ? 'Action recorded; check /pr-gate log for the result.' : 'Not applied: could not confirm this review. Check /pr-gate status.')
+      } finally {
+        pane.release?.()
+      }
+    }
+    const scope = rec.phase
+    const submit = async (reason: string): Promise<void> => {
+      if (!reason.trim()) {
+        $.ui.toast('Enter a nonblank reason or cancel.')
+        return
+      }
+      let active = false
+      await update($, waiverForm, current => {
+        active = current === key
+        return active ? '' : current ?? ''
+      })
+      if (active) await act(`waive ${scope} ${reason.trim()}`)
+    }
+    const covered = rec.waivers.some(one => one.scope === scope && one.head === rec.head && (scope === 'post' || one.base === rec.base))
+    if (rec.relayRev !== undefined && run?.status !== 'running' && !covered) {
+      return renderPane($, e, run, rec, now, { guidance: `Shared review: verify ownership, then use /pr-gate waive ${scope} <reason>.` })
+    }
+    return renderPane($, e, run, rec, now, {
+      stop: run?.status === 'running' ? () => act('stop') : undefined,
+      waiver: covered || (scope === 'pre' && rec.preStatus === 'passed') ? undefined : { scope, slug, editing, edit, submit },
+    })
   })
 }

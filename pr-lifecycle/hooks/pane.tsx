@@ -1,9 +1,9 @@
 // The pane: the status display for /pr-gate. It only reads (the run, the lifecycle record, the clock); nothing here starts a run or writes state,
-// except the Stop button, which runs the person's /pr-gate stop (R81).
+// except the person's Stop and waiver controls (R81).
 
 import type { EngineInterface, RenderInput } from 'claude-code'
 
-import type { Finding, LifecycleRecord, Run, Step } from '../types'
+import type { Finding, LifecycleRecord, Pending, Run, Step } from '../types'
 import { isBlocking } from './core'
 import { answersOf, raiseOf, isAcceptedRebuttal, isAcknowledged, isDisputed, isReverifyOwed, mergeHolds, usedRounds, waivedIds } from './lifecycle'
 import { elapsed, SPINNER } from './round'
@@ -51,7 +51,7 @@ const modelsOf = (run: Run): string => {
 }
 
 const colorOf = (run: Run | null): 'success' | 'claude' | 'warning' | 'error' => {
-  if (run === null || run.status === 'waived') return 'warning'
+  if (run === null || run.status === 'waived' || run.status === 'stopped') return 'warning'
   return run.status === 'passed' ? 'success' : run.status === 'running' ? 'claude' : 'error'
 }
 
@@ -97,8 +97,28 @@ const markOf = (one: Finding, rec: LifecycleRecord | undefined): Mark => {
   return { glyph: isBlocking(one) ? '●' : '·', said: lapse, isSettled: false, isOwed: false, isStruck: false }
 }
 
-export function renderPane($: Engine, e: RenderInput<'Pane'>, run: Run | null, rec: LifecycleRecord | undefined, now: number, actions: { stop: () => Promise<void> }) {
-  const { Box, Button, Text } = $.ui.resolve(e)
+const worker = (run: Run, one: Pending): string => {
+  if (one.role === 'verify') return run.lifecycle === 'post' ? 'Codex verification' : 'Fix reviewer'
+  if (one.role === 'fix') return 'Fixer'
+  if (one.role === 'challenge') return 'Codex challenge'
+  return run.roundKind === 'final-head-check' ? 'Codex final-head check' : 'Codex review'
+}
+
+type Actions = {
+  stop?: () => Promise<void>
+  guidance?: string
+  waiver?: {
+    scope: 'pre' | 'post'
+    slug: string
+    editing: boolean
+    edit: (open: boolean) => Promise<void>
+    submit: (reason: string) => Promise<void>
+  }
+}
+
+export function renderPane($: Engine, e: RenderInput<'Pane'>, run: Run | null, rec: LifecycleRecord | undefined, now: number, actions: Actions) {
+  const { Box, Button, Input, Text } = $.ui.resolve(e)
+  const { waiver } = actions
 
   if (run === null && rec === undefined) {
     return (
@@ -111,18 +131,20 @@ export function renderPane($: Engine, e: RenderInput<'Pane'>, run: Run | null, r
 
   const isRunning = run?.status === 'running'
   const frame = SPINNER[Math.floor(now / 1000) % SPINNER.length] ?? '⠋'
-  const waiting = (run?.pending ?? []).filter(one => one.answer === undefined).length
+  const waiting = isRunning ? run.pending.filter(one => one.answer === undefined) : []
+  const workers = waiting.filter(one => one.isMain !== true)
+  const activity = waiting.find(one => one.isMain)?.activity ?? (workers.length === 0 ? run?.activity : undefined)
   const headline =
     run === null
       ? ''
       : run.phase === 'review'
-        ? `codex round ${run.round}`
+        ? `${run.roundKind === 'final-head-check' ? 'final-head check' : 'codex'} round ${run.round}`
         : run.phase === 'fix'
           ? run.fixKind === 'advisory'
             ? `addressing advisories, round ${run.round}`
             : `fixing round ${run.round}`
           : run.phase === 'verify'
-            ? `reviewing the fix, round ${run.round}`
+            ? `${run.lifecycle === 'post' ? 'verifying answers' : 'reviewing the fix'}, round ${run.round}`
             : run.phase === 'collect'
               ? `collecting reviews, round ${run.round}`
               : run.phase === 'triage'
@@ -134,7 +156,7 @@ export function renderPane($: Engine, e: RenderInput<'Pane'>, run: Run | null, r
   const all = rowsOf(run, rec)
   const current = all.filter(one => one.round === round)
   const earlier = all.filter(one => one.round !== round)
-  const room = Math.max(4, (e.viewport?.rows ?? 30) - (run?.steps.length ?? 0) - 12)
+  const room = Math.max(4, (e.viewport?.rows ?? 30) - (run?.steps.length ?? 0) - workers.length - 12)
   const shown = [...current, ...earlier].slice(0, room)
   const hidden = all.length - shown.length
   const statusColor = colorOf(run)
@@ -178,7 +200,7 @@ export function renderPane($: Engine, e: RenderInput<'Pane'>, run: Run | null, r
         {run !== null && isRunning ? (
           <Text color="claude" wrap="truncate-end">
             {frame} in progress: {headline}
-            {waiting > 0 ? ` · waiting on ${waiting} agent${waiting === 1 ? '' : 's'}` : ''} · {elapsed(now - run.phaseStartedAt)}
+            {' · '}{elapsed(now - run.phaseStartedAt)}
           </Text>
         ) : awaited !== undefined ? (
           <Text color="warning" bold wrap="truncate-end">
@@ -189,10 +211,15 @@ export function renderPane($: Engine, e: RenderInput<'Pane'>, run: Run | null, r
             {(run?.status ?? (rec?.phase === 'pre' ? rec.preStatus : rec?.postStatus) ?? rec?.phase ?? '').toUpperCase()}
           </Text>
         )}
-        {run !== null && isRunning && run.activity !== '' && (
+        {run !== null && workers.map(one => (
+          <Text key={one.step} wrap="truncate-end">
+            {`${one.isStarting ? 'Starting' : 'Background'}: ${worker(run, one)}${one.activity ? ` · ${one.activity}` : ''}`}
+          </Text>
+        ))}
+        {isRunning && activity && (
           <Text dimColor wrap="truncate-end">
             {'  '}
-            {run.activity}
+            {activity}
           </Text>
         )}
         {run !== null && !isRunning && run.message !== undefined && run.message !== rec?.message && <Text wrap="wrap">{run.message}</Text>}
@@ -241,9 +268,20 @@ export function renderPane($: Engine, e: RenderInput<'Pane'>, run: Run | null, r
         {hidden > 0 && <Text dimColor>+{hidden} more</Text>}
       </Box>
 
-      {run !== null && isRunning && (
+      {actions.guidance && <Text dimColor wrap="wrap">{actions.guidance}</Text>}
+      {waiver?.editing ? (
+        <Box marginTop={1} flexDirection="column">
+          <Text bold>{`Waive ${waiver.scope} for ${waiver.slug} ${rec?.pr ? `#${rec.pr}` : rec?.branch} at ${rec?.head.slice(0, 7)}?`}</Text>
+          <Text wrap="wrap">
+            {waiver.scope === 'pre' ? 'The PR may open.' : 'The agent may merge once other holds clear.'} Submit a reason to confirm.
+          </Text>
+          <Input key="reason" placeholder="Reason (required)" onSubmit={waiver.submit} />
+          <Button key="cancel" label="Cancel" onPress={() => waiver.edit(false)} />
+        </Box>
+      ) : (actions.stop || waiver) && (
         <Box marginTop={1}>
-          <Button key="stop" label="Stop the gate" onPress={() => void actions.stop()} />
+          {actions.stop && <Button key="stop" label="Stop the gate" onPress={actions.stop} />}
+          {waiver && <Button key={`waive-${waiver.scope}`} label={`Waive ${waiver.scope}`} onPress={() => waiver.edit(true)} />}
         </Box>
       )}
     </Box>
