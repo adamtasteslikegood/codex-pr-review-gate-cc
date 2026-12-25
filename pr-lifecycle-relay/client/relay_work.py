@@ -11,9 +11,12 @@ through SSL_CERT_FILE, which its env files set.
         work.checkpoint("gh#12", "parser done", commit=sha, branch="work/gh-12", notes="notes/gh-12.md")
     work.release("gh#12", "done", "PR opened")
 
-Every call returns the relay's JSON answer, or raises RelayRefused (held, lost, not allowed, not found, bad request) or RelayDown (no
-answer, a 5xx, a timeout, or a body that isn't JSON). The secret is the caller's: keep one per checkout or session, 32 characters or more,
-and pass the same one again after a restart so a renewal works.
+A call returns the relay's JSON answer. It raises RelayRefused when the relay refuses (held, lost, not allowed, not found, bad
+request) and RelayDown when no answer comes. Once an answer's body has been read and decoded, the status sorts it: a 5xx raises
+RelayDown without being parsed as JSON, and below 500 a body that isn't JSON raises RelayRefused, as Access's login page for a
+missing or expired credential does. That is not every error: one raised while an error answer's body is read, or while a successful
+answer's is decoded, reaches the caller as it is. The secret is the caller's: keep one per checkout or session, 32 characters or
+more, and pass the same one again after a restart so a renewal works.
 """
 
 from __future__ import annotations
